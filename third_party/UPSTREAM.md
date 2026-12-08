@@ -17,6 +17,7 @@ Project-maintained changes:
 - Up to eight additional numeric STUN destinations per ICE agent.
 - A relay-only policy enforced at the local candidate-pair creation boundary.
 - Candidate and entry capacity adjustments for bounded predicted candidates.
+- Darwin system CSPRNG support through `arc4random_buf`, without the weak random fallback on Apple platforms.
 
 Related extension entry point: [../src/juice_ext.c](../src/juice_ext.c). Public extension header: [libjuice/include/juice/juice_ext.h](libjuice/include/juice/juice_ext.h).
 

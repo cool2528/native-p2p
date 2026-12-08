@@ -15,8 +15,10 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <sys/types.h>
 #include <sys/select.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #endif
 
@@ -104,7 +106,7 @@ bool selectable(Socket fd) noexcept {
 #endif
 }
 
-void set_nonblocking(Socket fd) {
+void configure_socket(Socket fd) {
 #ifdef _WIN32
     u_long value = 1;
     if (ioctlsocket(fd, FIONBIO, &value) != 0)
@@ -115,16 +117,32 @@ void set_nonblocking(Socket fd) {
         throw std::runtime_error("Setting nonblocking socket failed");
 #endif
     if (!selectable(fd)) throw std::runtime_error("Socket exceeds select descriptor limit");
+#ifdef __APPLE__
+    // Configure every native socket, including accepted sockets; do not rely on
+    // listener option inheritance or change the process-wide SIGPIPE handler.
+    const int no_sigpipe = 1;
+    if (::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &no_sigpipe,
+                     static_cast<SockLen>(sizeof(no_sigpipe))) != 0)
+        throw std::runtime_error("Setting socket SIGPIPE suppression failed");
+#endif
 }
 
 int raw_read(Socket fd, char* data, int size) noexcept {
-    return static_cast<int>(::recv(fd, data, size, 0));
+#ifdef _WIN32
+    return ::recv(fd, data, size, 0);
+#else
+    // The int-sized request also bounds the POSIX ssize_t result to int.
+    return static_cast<int>(::recv(fd, data, static_cast<std::size_t>(size), 0));
+#endif
 }
 int raw_write(Socket fd, const char* data, int size) noexcept {
 #ifdef _WIN32
     return ::send(fd, data, size, 0);
+#elif defined(__APPLE__)
+    // SO_NOSIGPIPE is installed before connect/listen or any accepted-socket I/O.
+    return static_cast<int>(::send(fd, data, static_cast<std::size_t>(size), 0));
 #else
-    // Suppress SIGPIPE per send, without changing any process-wide signal state.
+    // Linux suppresses SIGPIPE per send, without process-wide signal changes.
     return static_cast<int>(::send(fd, data, static_cast<std::size_t>(size), MSG_NOSIGNAL));
 #endif
 }
@@ -137,8 +155,8 @@ std::string tls_error(const char* operation) {
     return std::string(operation) + ": " + text.data();
 }
 
-// A socket BIO keeps the native Winsock SOCKET width and applies MSG_NOSIGNAL
-// on Linux. Its socket is owned by Transport, never by BIO/SSL.
+// A socket BIO keeps the native Winsock SOCKET width and shares raw_write's
+// per-socket/per-send SIGPIPE handling. Transport owns the socket, not BIO/SSL.
 int bio_read(BIO* bio, char* data, int size) {
     BIO_clear_retry_flags(bio);
     const auto* fd = static_cast<const Socket*>(BIO_get_data(bio));
@@ -222,8 +240,8 @@ bool wait_socket(Socket fd, bool write, Time deadline) {
         if (write) FD_SET(fd, &write_set); else FD_SET(fd, &read_set);
         FD_SET(fd, &except_set);
         timeval timeout{};
-        timeout.tv_sec = static_cast<long>(left.count() / 1000000);
-        timeout.tv_usec = static_cast<long>(left.count() % 1000000);
+        timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(left.count() / 1000000);
+        timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(left.count() % 1000000);
 #ifdef _WIN32
         const int result = ::select(0, &read_set, &write_set, &except_set, &timeout);
 #else
@@ -433,7 +451,7 @@ Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline
     for (auto* address = addresses; address && Clock::now() < deadline; address = address->ai_next) {
         OwnedSocket socket(::socket(address->ai_family, address->ai_socktype, address->ai_protocol));
         if (socket.fd == kInvalidSocket) continue;
-        set_nonblocking(socket.fd);
+        configure_socket(socket.fd);
         if (::connect(socket.fd, address->ai_addr, static_cast<SockLen>(address->ai_addrlen)) == 0)
             return socket.release();
         const int error = socket_error();
@@ -466,7 +484,7 @@ Socket listen_socket(const BrokerConfig& config) {
     }
     OwnedSocket socket(::socket(family, SOCK_STREAM, IPPROTO_TCP));
     if (socket.fd == kInvalidSocket) throw std::runtime_error("Creating broker socket failed");
-    set_nonblocking(socket.fd);
+    configure_socket(socket.fd);
 #ifdef _WIN32
     const int exclusive = 1;
     if (setsockopt(socket.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
@@ -653,7 +671,7 @@ private:
             }
             if (clients_.size() >= config_.max_clients) continue; // bounded fail-close
             try {
-                set_nonblocking(accepted.fd);
+                configure_socket(accepted.fd);
                 auto client = std::make_unique<Client>();
                 client->id = next_id_++;
                 client->accepted = client->activity = Clock::now();
@@ -808,7 +826,7 @@ private:
         if (remaining <= 0) return;
         const auto wait = (std::min)(remaining, std::int64_t(20000));
         timeval timeout{};
-        timeout.tv_usec = static_cast<long>(wait);
+        timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(wait);
 #ifdef _WIN32
         const int result = ::select(0, &read_set, &write_set, nullptr, &timeout);
 #else

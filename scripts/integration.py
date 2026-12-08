@@ -76,12 +76,13 @@ def case(name,fn):
 try:
     certdir=a.out/'ephemeral-tls';certdir.mkdir(exist_ok=True)
     cert=certdir/'localhost.crt';key=certdir/'localhost.key'
-    cmd=[a.openssl,'req','-x509','-newkey','rsa:2048','-noenc','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1','-keyout',str(key),'-out',str(cert)]
+    request_config=ROOT/'config/openssl.cnf'
+    cmd=[a.openssl,'req','-config',str(request_config),'-x509','-newkey','rsa:2048','-noenc','-days','1','-subj','/CN=localhost','-addext','subjectAltName=DNS:localhost,IP:127.0.0.1','-keyout',str(key),'-out',str(cert)]
     with open(a.out/'cert-generation.log','wb') as log:
         subprocess.run(cmd,env=ENV,stdin=subprocess.DEVNULL,stdout=log,stderr=log,check=True,timeout=15)
     unrelated_cert=certdir/'unrelated.crt';unrelated_key=certdir/'unrelated.key'
     with open(a.out/'unrelated-cert-generation.log','wb') as log:
-        subprocess.run([a.openssl,'req','-x509','-newkey','rsa:2048','-noenc','-days','1','-subj','/CN=Unrelated-Test-CA','-addext','basicConstraints=critical,CA:TRUE','-keyout',str(unrelated_key),'-out',str(unrelated_cert)],env=ENV,stdin=subprocess.DEVNULL,stdout=log,stderr=log,check=True,timeout=15)
+        subprocess.run([a.openssl,'req','-config',str(request_config),'-x509','-newkey','rsa:2048','-noenc','-days','1','-subj','/CN=Unrelated-Test-CA','-addext','basicConstraints=critical,CA:TRUE','-keyout',str(unrelated_key),'-out',str(unrelated_cert)],env=ENV,stdin=subprocess.DEVNULL,stdout=log,stderr=log,check=True,timeout=15)
     plain_port,tls_port=tcp_port(),tcp_port()
     while tls_port==plain_port: tls_port=tcp_port()
     plain=launch('p2p_signal',['--plain','--bind','127.0.0.1','--port',plain_port,'--seconds',120],'broker-plain');listening(plain_port,plain)

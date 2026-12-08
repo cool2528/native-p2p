@@ -27,7 +27,29 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 - `p2p_tests`：策略、认证加密、协议及本机 ICE 测试。
 - `p2p_prediction_fixture`：驱动主入口非空预测路径的本机测试对端。
 
-## 构建
+## Actions 自动构建与下载
+
+工作流在推送到 `main`、`pull_request` 和手动 `workflow_dispatch` 时触发，五个 job 使用只读仓库权限，分别执行 Release 构建、CTest 和 [11 项本机集成验证](scripts/integration.py)，通过后生成测试包：
+
+| 平台 | runner | Actions artifact | 内层压缩包 |
+| --- | --- | --- | --- |
+| Windows x64 | `windows-2022` | `native-p2p-windows-x64` | `native-p2p-windows-x64.zip` |
+| macOS Apple Silicon | `macos-15`（arm64） | `native-p2p-macos-arm64` | `native-p2p-macos-arm64.tar.gz` |
+| macOS Intel | `macos-15-intel`（x64） | `native-p2p-macos-x64` | `native-p2p-macos-x64.tar.gz` |
+| Linux x64 | `ubuntu-22.04` | `native-p2p-linux-x64` | `native-p2p-linux-x64.tar.gz` |
+| Linux ARM64 | `ubuntu-22.04-arm` | `native-p2p-linux-arm64` | `native-p2p-linux-arm64.tar.gz` |
+
+登录 GitHub 后打开 [本仓库 Actions](https://github.com/cool2528/native-p2p/actions)，选择 **Build and Test** 对应提交的 run，在摘要页 **Artifacts** 下载所需平台产物。若下载得到 Actions 外层 ZIP，先解压，再取表中的平台压缩包；macOS/Linux 保留内层 `tar.gz`，使用 `tar` 解包。此处采用 Actions run 产物分发；实际是否构建、测试通过，以选定 run 的 job 和日志为准。
+
+包内包含 `bin/` 下的 3 个正式程序、2 个测试程序及原生静态 OpenSSL CLI，以及 `config/openssl.cnf`、许可、文档、`SHA256SUMS.txt` 和 `BUILDINFO.json`；临时 TLS 测试私钥及凭据排除在上传内容外。CI 固定从源码构建 OpenSSL 3.6.3 并静态链接，Windows 使用静态 CRT。
+
+macOS 项目与依赖的构建目标为 12.0，包内程序做 ad-hoc 签名与校验，检查动态依赖中没有 Homebrew 路径；这些是未做 Developer ID 签名和 Apple 公证的自编测试构建。12.0 是构建目标，真实系统覆盖以对应 run 和双机记录为准。
+
+Linux 包采用 Ubuntu 22.04 / glibc 2.35 构建基线，保留系统 glibc、libstdc++ 等动态依赖；实际机器先检查架构与 `ldd` 输出。精确构建提交、依赖及签名信息查看对应包的 `BUILDINFO.json`。
+
+在另一台 Mac 或 Linux 与当前 Windows 做双机测试，见 [跨平台下载与双机测试](docs/cross-platform-test.md)。先运行包内 `p2p_peer --help` 和 `p2p_tests`，再按文档建立 TLS 信令；下面的 `--plain` 示例仅用于同一台机器。
+
+## 本地源码构建
 
 Windows 需要 Visual Studio 2022 C++ 工具、CMake 3.24 或更新版本、PowerShell 7，以及 OpenSSL 3 开发头文件和库。本仓库已在 Windows x64、MSVC 19.44、OpenSSL 3.6.3 环境完成构建、CTest 和 11 项本机集成验证；生成记录位于本地 `reports/verified-run/`，由 Git 忽略。
 
@@ -47,9 +69,9 @@ cmake -S . -B build -G "Visual Studio 17 2022" -A x64 -DOPENSSL_ROOT_DIR="[OpenS
 cmake --build build --config Release --parallel 6
 ```
 
-libjuice 源码随仓库提供，固定为 **v1.7.0**、提交 `5948a4162d37bc213d6051b67ee2876ccc5a99a6`，配置阶段不下载依赖。OpenSSL 由本地开发包提供。Windows 程序还需要匹配架构的 Microsoft Visual C++ 运行库；使用动态 OpenSSL 时，其 DLL 也须可被程序加载。
+libjuice 源码随仓库提供，固定为 **v1.7.0**、提交 `5948a4162d37bc213d6051b67ee2876ccc5a99a6`，配置阶段不下载依赖。上面是本地开发包构建流程；采用动态 CRT 或动态 OpenSSL 时，匹配架构的 Microsoft Visual C++ 运行库及 OpenSSL DLL 须可被程序加载。Actions 测试包使用前节的静态 OpenSSL / Windows CRT 配置。
 
-Linux 构建分支尚未实测，以下是待验证命令：
+Linux 本地构建命令如下；CI 的 x64/ARM64 实测状态查看对应 Actions run：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -106,11 +128,13 @@ $env:P2P_SIGNAL_TOKEN = "[共同约定的信令token]"
 .\p2p_peer.exe --role offer --room room1 --signal signal.example.test:39001 --ca trusted-ca.pem --server-name signal.example.test --mode full --stun [STUN_IP1]:3478 --stun [STUN_IP2]:3478 --stun [STUN_IP3]:3478 --timeout 40 --result offer.json
 ```
 
-另一端使用 `--role answer`。跨网连接选择实际网络接口；本机示例中的 `--bind 127.0.0.1` 只用于环回。`--ca` 指定可信 CA 文件，`--server-name` 指定证书预期名称。
+另一端使用 `--role answer`，双方采用相同 room、`P2P_ROOM_KEY`、`P2P_SIGNAL_TOKEN` 和轮数。跨机信令使用 TLS；源码将 `--plain` 严格限制为 `127.0.0.1`、`::1` 或 `localhost`。跨机 peer 省略本机示例的 `--bind 127.0.0.1`，由 ICE 收集实际网络接口候选。`--ca` 指定可信证书文件，`--server-name` 指定证书预期名称或 IP，并匹配证书的 SAN。
+
+同 LAN 或共享手机热点时，先以 `--mode lite`、不加 STUN/TURN 验证 Windows ↔ Mac 通路；该结果只证明当前 LAN 可达。异地测试需要双方可达的信令和 STUN/TURN 服务，可使用自备公网服务器或正确配置的端口映射。包含自签证书、PowerShell/bash 命令和结果判读的完整步骤见 [双机测试文档](docs/cross-platform-test.md)。
 
 `full` 模式增加采样与预测，`lite` 模式只运行普通 ICE；这里的 `lite` 是应用策略开关。采样 `--stun` 接受数字 IPv4/IPv6 地址，IPv6 端点写成 `[地址]:端口`，最多 8 个。目的地身份按实际地址和端口区分；同一目的地换标签不增加证据。独立公网 IP 的服务通常更适合观察目的地变化。
 
-采样顺序访问同一个 ICE socket 的不同 STUN 目的地。4 秒观察窗口内证据不完整时跳过预测，继续普通 ICE。`Stable` 只表示本批映射稳定，不代表完整的 NAT 过滤行为。`--linear-budget 1..50` 和 `--random-budget 1..100` 可缩小预算；主循环每 50ms 最多注入一个预测候选，再由 ICE 检查和提名确认通路。
+采样顺序访问同一个 ICE socket 的不同 STUN 目的地。4 秒观察窗口内证据不完整时跳过预测，继续普通 ICE。`nat_profile` 日志中的 `kind="stable"` 只表示本批映射稳定，完整 NAT 类型与过滤行为还需其他证据。`--linear-budget 1..50` 和 `--random-budget 1..100` 可缩小预算；主循环每 50ms 最多注入一个预测候选，再由 ICE 检查和提名确认通路。
 
 ## STUN/TURN
 

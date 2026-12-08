@@ -1,0 +1,8 @@
+# Minimal, relocatable configuration for the bundled OpenSSL command line.
+# Example: bin/openssl req -config config/openssl.cnf ...
+[req]
+default_bits = 2048
+distinguished_name = native_p2p_dn
+
+[native_p2p_dn]
+commonName = NativeP2P test endpoint
