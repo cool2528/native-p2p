@@ -1,0 +1,7 @@
+* text=auto eol=lf
+# Preserve upstream bytes and formatting in vendored source and license files.
+third_party/** -text -whitespace
+*.png binary
+*.jpg binary
+*.ico binary
+*.pdf binary

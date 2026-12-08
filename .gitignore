@@ -1,0 +1,50 @@
+# Local builds and generated deliverables
+/build/
+/build-*/
+/out/
+/dist/
+/reports/
+/CMakeUserPresets.json
+compile_commands.json
+
+# Compiler, IDE and OS files
+.vs/
+.idea/
+.vscode/
+*.obj
+*.o
+*.pdb
+*.ilk
+*.idb
+*.exp
+*.lib
+*.a
+*.dll
+*.so
+*.so.*
+*.dylib
+*.exe
+*.app
+*.zip
+*.tar.gz
+.DS_Store
+Thumbs.db
+
+# Local Python caches
+__pycache__/
+*.py[cod]
+.venv/
+
+# Per-machine settings and generated credentials
+.env
+.env.*
+*.local
+*.key
+*.pem
+*.p12
+*.pfx
+*.crt
+*.cer
+*.log
+/offer.json
+/answer.json
