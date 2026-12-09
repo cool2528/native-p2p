@@ -156,6 +156,11 @@ elif a.phase == 'configure':
 elif a.phase == 'build':
     run(['cmake', '--build', a.build_dir, '--config', 'Release', '--parallel', '3'], 'build.log')
 else:
+    if os.name == 'nt':
+        test_tmp = REPORTS / 'test-tmp'
+        test_tmp.mkdir(parents=True, exist_ok=True)
+        env['TEMP'] = str(test_tmp)
+        env['TMP'] = str(test_tmp)
     if a.openssl_cli is None or not a.openssl_cli.is_file():
         raise RuntimeError('Set OPENSSL_CLI or --openssl-cli for the integration certificate tests')
     run(['ctest', '--test-dir', a.build_dir, '-C', 'Release', '--output-on-failure',
@@ -164,3 +169,5 @@ else:
          '--out', REPORTS / 'integration', '--openssl', a.openssl_cli], 'integration.log')
     run([sys.executable, ROOT / 'scripts/test_stun_probe.py', '--bin', a.build_dir / 'bin',
          '--out', REPORTS / 'stun-probe-tests.json'], 'stun-probe-tests.log')
+    run([sys.executable, ROOT / 'scripts/test_manual_pair.py', '--bin', a.build_dir / 'bin',
+         '--out', REPORTS / 'manual'], 'manual-pair-tests.log')

@@ -76,6 +76,7 @@ jobs:
             reports/ci/*.json
             reports/ci/integration/*.log
             reports/ci/integration/*.json
+            reports/ci/manual/*.json
             build-actions/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
           retention-days: 14

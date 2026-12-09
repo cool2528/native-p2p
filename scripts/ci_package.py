@@ -126,6 +126,9 @@ if not a.smoke_only:
     stun_tests = json.loads((REPORTS / 'stun-probe-tests.json').read_text(encoding='utf-8'))
     if not stun_tests['pass'] or len(stun_tests['tests']) != 7:
         raise RuntimeError('All seven standalone STUN regression cases must pass before packaging')
+    manual_tests = json.loads((REPORTS / 'manual/results.json').read_text(encoding='utf-8'))
+    if not manual_tests['pass'] or len(manual_tests['tests']) != 5 or manual_tests['children_running']:
+        raise RuntimeError('All five no-signaling manual pairing cases must pass before packaging')
     if a.openssl_cli is None or not a.openssl_cli.is_file() or a.openssl_license is None or not a.openssl_license.is_file():
         raise RuntimeError('The bundled static OpenSSL CLI and its license are required')
     staging = OUT / 'stage' / NAME
@@ -163,7 +166,7 @@ if not a.smoke_only:
             'os_observed': platform.platform(), 'openssl': record,
             'openssl_version': command([openssl, 'version']).strip(),
             'dependencies': observations, 'integration_cases_passed': 11,
-            'standalone_stun_cases_passed': 7,
+            'standalone_stun_cases_passed': 7, 'manual_pairing_cases_passed': 5,
             'macos_deployment_target': '12.0' if a.platform.startswith('macos-') else None,
             'linux_build_baseline': 'Ubuntu 22.04 / glibc 2.35' if a.platform.startswith('linux-') else None,
             'macos_signature': 'ad-hoc, not notarized' if a.platform.startswith('macos-') else None}
@@ -199,6 +202,10 @@ else:
         isolated['OPENSSL_CONF'] = str(bundle / 'config/openssl.cnf')
         if os.name == 'nt':
             isolated['PATH'] = str(Path(env['SYSTEMROOT']) / 'System32') + ';' + env['SYSTEMROOT']
+            test_tmp = unpacked / 'test-tmp'
+            test_tmp.mkdir()
+            isolated['TEMP'] = str(test_tmp)
+            isolated['TMP'] = str(test_tmp)
         checks = []
         for name, arguments in [('p2p_peer', ['--help']), ('p2p_signal', ['--help']),
                                 ('p2p_ice_server', ['--help']), ('openssl', ['version']), ('p2p_tests', [])]:

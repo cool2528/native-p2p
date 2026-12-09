@@ -11,6 +11,7 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 | 能力 | 当前实现 |
 | --- | --- |
 | 双端发现 | TLS 信令服务，双人房间、offer/answer 角色、token、队列和超时 |
+| 手动配对 | 无信令服务器，私下复制 OFFER/ANSWER，保留同一个 ICE socket |
 | 标准 ICE | host、srflx、prflx、relay 候选，trickle 交换与真实 UDP 检查 |
 | 同 socket 采样 | 复用实际 ICE UDP socket，顺序访问最多 8 个数字 STUN 目的地 |
 | 受限预测 | 至少 3 个有效目的地；线性最多 50 轮，随机最多 100 个唯一非零端口 |
@@ -29,7 +30,7 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 
 ## Actions 自动构建与下载
 
-工作流在推送到 `main`、`pull_request` 和手动 `workflow_dispatch` 时触发，五个 job 使用只读仓库权限，分别执行 Release 构建、CTest 和 [11 项本机集成验证](scripts/integration.py)，通过后生成测试包：
+工作流在推送到 `main`、`pull_request` 和手动 `workflow_dispatch` 时触发，五个 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[5 项无信令手动配对验证](scripts/test_manual_pair.py)，通过后生成测试包：
 
 | 平台 | runner | Actions artifact | 内层压缩包 |
 | --- | --- | --- | --- |
@@ -98,6 +99,24 @@ macOS / Linux：
 独立检测不需要 `--role`、`--room`、PSK 或信令地址；支持解析服务器域名。返回 `status="PASS"` 时，`mappings` 中的 `mapped_ip`、`mapped_port` 是该 STUN 响应观察到的映射。它只证明本次 UDP Binding 查询成功，不代表两台机器已经直连，也不据此认定完整 NAT 类型。未收到有效响应时退出码为 `2`，DNS/参数错误为 `1`；成功为 `0`。`--timeout` 限制 UDP 等待，DNS 使用系统解析超时。
 
 也可省略 `--stun`，默认检测 Cloudflare 的 `stun.cloudflare.com:3478`。从 `--help` 确认下载版本含 `--stun-test`；旧版本没有这个参数。[Cloudflare 官方 STUN 说明](https://developers.cloudflare.com/realtime/turn/faq/)指出该服务免费，无需 TURN 凭据。
+
+## 无信令服务器的手动配对
+
+异地双方可以直接交换临时连接码，不需要部署信令服务器或预设 PSK。两边必须使用包含 `--manual` 的同一版本，并保持进程运行。
+
+Windows（生成 OFFER）：
+
+```powershell
+.\p2p_peer.exe --manual --role offer --stun stun.cloudflare.com:3478 --result manual-windows.json
+```
+
+Mac（导入 OFFER，生成 ANSWER）：
+
+```bash
+./p2p_peer --manual --role answer --stun stun.cloudflare.com:3478 --result manual-macos.json
+```
+
+复制 Windows 输出的完整 OFFER 块给 Mac；Mac 粘贴后把完整 ANSWER 块复制回 Windows。Windows 导入 ANSWER 后，马上在 Mac 输入 `go` 并回车。程序始终复用创建配对码时的同一个 ICE socket；复制阶段默认等待 600 秒，STUN 保活继续运行。配对码携带本次临时凭据，仅私下发给对方。完整步骤、TURN 选项和结果判读见[手动配对说明](docs/manual-pairing.md)。
 
 ## 本机双端示例
 

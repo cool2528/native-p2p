@@ -1,4 +1,5 @@
 #include "p2p/crypto.hpp"
+#include "p2p/manual_pair.hpp"
 #include "p2p/punch.hpp"
 #include "p2p/signaling.hpp"
 #include "p2p/stun_probe.hpp"
@@ -133,21 +134,49 @@ void help() {
            "  --gen-key               print a new random 256-bit room key\n"
            "  --stun-test             standalone STUN test; no role, room, key or signaling required\n"
            "                          default server: stun.cloudflare.com:3478; timeout bounds UDP "
-           "wait\n";
+           "wait\n"
+           "  --manual --role offer|answer   copy codes directly; no signaling server or PSK setup\n"
+           "  --pairing-timeout 15..1800     manual input deadline, default 600 seconds\n"
+           "  --gather-timeout 1..60        manual candidate gathering deadline, default 30\n"
+           "  --no-stun                     manual LAN-only test; default uses Cloudflare STUN\n";
 }
 int run(const Args &args) {
-    args.validate({"--help",          "--gen-key",       "--role",       "--room",
-                   "--signal",        "--plain",         "--ca",         "--server-name",
-                   "--key-env",       "--token-env",     "--stun",       "--turn",
-                   "--turn-user-env", "--turn-pass-env", "--bind",       "--mode",
-                   "--linear-budget", "--random-budget", "--relay-only", "--timeout",
-                   "--rounds",        "--result",        "--verbose",    "--stun-test"});
+    args.validate({"--help",
+                   "--gen-key",
+                   "--role",
+                   "--room",
+                   "--signal",
+                   "--plain",
+                   "--ca",
+                   "--server-name",
+                   "--key-env",
+                   "--token-env",
+                   "--stun",
+                   "--turn",
+                   "--turn-user-env",
+                   "--turn-pass-env",
+                   "--bind",
+                   "--mode",
+                   "--linear-budget",
+                   "--random-budget",
+                   "--relay-only",
+                   "--timeout",
+                   "--rounds",
+                   "--result",
+                   "--verbose",
+                   "--stun-test",
+                   "--manual",
+                   "--pairing-timeout",
+                   "--gather-timeout",
+                   "--no-stun"});
     if (args.has("--help")) {
         help();
         return 0;
     }
     if (args.has("--stun-test"))
         return run_stun_probe(args);
+    if (args.has("--manual"))
+        return run_manual_pair(args);
     if (args.has("--gen-key")) {
         auto k = random_key();
         std::cout << hex(k.data(), k.size()) << std::endl;

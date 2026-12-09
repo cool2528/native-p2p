@@ -48,3 +48,7 @@ __pycache__/
 *.log
 /offer.json
 /answer.json
+/manual-windows.json
+/manual-macos.json
+/manual-linux.json
+*.np2p

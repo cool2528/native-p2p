@@ -4,6 +4,8 @@ int run_punch_tests();
 int run_crypto_tests();
 int run_signaling_tests();
 int run_ice_tests();
+int run_manual_code_tests();
+int run_manual_input_tests();
 int main() {
     try {
         int failures = 0;
@@ -11,6 +13,8 @@ int main() {
         failures += run_crypto_tests();
         failures += run_signaling_tests();
         failures += run_ice_tests();
+        failures += run_manual_code_tests();
+        failures += run_manual_input_tests();
         std::cout << "{\"suite\":\"all\",\"status\":\"" << (failures ? "FAIL" : "PASS")
                   << "\",\"failures\":" << failures << "}" << std::endl;
         return failures ? 1 : 0;

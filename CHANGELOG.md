@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 新增 `--manual` 手动配对：保持同一个 ICE socket，通过私下交换 OFFER/ANSWER 码直接配对，无需信令服务。
+- 配对码与会话绑定，增加有界终端输入、加密往返、UDP 收尾重试及无信令回归验证。
 - 新增 `p2p_peer --stun-test` 独立检测，无需角色、房间、密钥或信令，默认测试 Cloudflare 免费 STUN。
 - 新增七项独立 STUN 回归，覆盖正确映射、无响应、错误事务、错误源、畸形响应、DNS 错误及 peer 参数误用。
 - 新增 GitHub Actions 五平台原生构建：Windows x64、macOS ARM64/x64、Linux x64/ARM64。
