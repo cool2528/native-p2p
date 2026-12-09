@@ -522,7 +522,7 @@ int agent_get_local_description(juice_agent_t *agent, char *buffer, size_t size)
 
 int agent_set_remote_description(juice_agent_t *agent, const char *sdp) {
 	conn_lock(agent);
-	JLOG_VERBOSE("Setting remote SDP description: %s", sdp);
+	JLOG_VERBOSE("Setting remote SDP description");
 
 	ice_description_t remote;
 	int ret = ice_parse_sdp(sdp, &remote);
@@ -709,9 +709,11 @@ int agent_relay_send(juice_agent_t *agent, agent_stun_entry_t *entry, const addr
 	JLOG_VERBOSE("Sending datagram via TURN Send Indication, size=%d", size);
 
 	// Send CreatePermission if necessary
-	if (!turn_has_permission(&entry->turn->map, dst))
-		if (agent_send_turn_create_permission_request(agent, entry, dst, ds))
-			return -1;
+	if (!turn_has_permission(&entry->turn->map, dst)) {
+		int ret = agent_send_turn_create_permission_request(agent, entry, dst, ds);
+		if (ret < 0)
+			return ret;
+	}
 
 	// Send the data in a TURN Send indication
 	stun_message_t msg;
@@ -743,9 +745,11 @@ int agent_channel_send(juice_agent_t *agent, agent_stun_entry_t *entry, const ad
 
 	// Send ChannelBind if necessary
 	uint16_t channel;
-	if (!turn_get_bound_channel(&entry->turn->map, record, &channel))
-		if (agent_send_turn_channel_bind_request(agent, entry, record, ds, &channel) < 0)
-			return -1;
+	if (!turn_get_bound_channel(&entry->turn->map, record, &channel)) {
+		int ret = agent_send_turn_channel_bind_request(agent, entry, record, ds, &channel);
+		if (ret < 0)
+			return ret;
+	}
 
 	JLOG_VERBOSE("Sending datagram via TURN ChannelData, channel=0x%hX, size=%d", channel, size);
 
@@ -1282,15 +1286,14 @@ int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
 		strcpy(username, msg->credentials.username);
 		char *separator = strchr(username, ':');
 		if (!separator) {
-			JLOG_WARN("STUN username invalid, username=\"%s\"", username);
+			JLOG_WARN("STUN username invalid");
 			return -1;
 		}
 		*separator = '\0';
 		const char *local_ufrag = username;
 		const char *remote_ufrag = separator + 1;
 		if (strcmp(local_ufrag, agent->local.ice_ufrag) != 0) {
-			JLOG_WARN("STUN local ufrag check failed, expected=\"%s\", actual=\"%s\"",
-			          agent->local.ice_ufrag, local_ufrag);
+			JLOG_WARN("STUN local ufrag check failed");
 			return -1;
 		}
 		// RFC 8445 7.3. STUN Server Procedures:
@@ -1299,8 +1302,7 @@ int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
 		// immediately generate a response.
 		if (*agent->remote.ice_ufrag != '\0' &&
 		    strcmp(remote_ufrag, agent->remote.ice_ufrag) != 0) {
-			JLOG_WARN("STUN remote ufrag check failed, expected=\"%s\", actual=\"%s\"",
-			          agent->remote.ice_ufrag, remote_ufrag);
+			JLOG_WARN("STUN remote ufrag check failed");
 			return -1;
 		}
 	}
@@ -1312,7 +1314,7 @@ int agent_verify_stun_binding(juice_agent_t *agent, void *buf, size_t size,
 		return -1;
 	}
 	if (!stun_check_integrity(buf, size, msg, password)) {
-		JLOG_WARN("STUN integrity check failed, password=\"%s\"", password);
+		JLOG_WARN("STUN integrity check failed");
 		return -1;
 	}
 	return 0;
@@ -1356,23 +1358,50 @@ int agent_verify_credentials(juice_agent_t *agent, const agent_stun_entry_t *ent
 
 int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_message_t *msg,
                         const addr_record_t *src, const addr_record_t *relayed) {
-	if (msg->msg_method == STUN_METHOD_BINDING && msg->has_integrity) {
+	const bool binding = msg->msg_method == STUN_METHOD_BINDING;
+	if (binding && msg->msg_class == STUN_CLASS_REQUEST)
+		++agent->ice_diagnostics.binding_requests_received;
+
+	/* Find response transactions before authentication so rejected CHECK responses
+	 * are still observable. Ordinary SERVER transactions never enter this count. */
+	agent_stun_entry_t *entry = STUN_IS_RESPONSE(msg->msg_class)
+	                                ? agent_find_entry_from_transaction_id(agent, msg->transaction_id)
+	                                : NULL;
+	const bool check_response = binding && STUN_IS_RESPONSE(msg->msg_class) && entry &&
+	                            entry->type == AGENT_STUN_ENTRY_TYPE_CHECK;
+	if (check_response)
+		++agent->ice_diagnostics.check_responses_received;
+
+	bool binding_authenticated = false;
+	if (binding && msg->has_integrity) {
 		JLOG_VERBOSE("STUN message is from the remote peer");
 		// Verify the message now
 		if (agent_verify_stun_binding(agent, buf, size, msg)) {
+			++agent->ice_diagnostics.binding_auth_failures;
 			JLOG_WARN("STUN message verification failed");
 			return -1;
 		}
+		if (msg->msg_class == STUN_CLASS_REQUEST || msg->msg_class == STUN_CLASS_RESP_SUCCESS) {
+			binding_authenticated = true;
+		} else if (check_response && msg->msg_class == STUN_CLASS_RESP_ERROR) {
+			/* The pin permits error responses without verification. Measure real
+			 * integrity here without changing that processing policy. */
+			if (*agent->remote.ice_pwd &&
+			    stun_check_integrity(buf, size, msg, agent->remote.ice_pwd))
+				binding_authenticated = true;
+			else
+				++agent->ice_diagnostics.binding_auth_failures;
+		}
+		if (binding_authenticated && msg->msg_class == STUN_CLASS_REQUEST)
+			++agent->ice_diagnostics.binding_requests_authenticated;
 		if (agent_add_remote_reflexive_candidate(agent, ICE_CANDIDATE_TYPE_PEER_REFLEXIVE,
 		                                         msg->priority, src)) {
 			JLOG_WARN("Failed to add remote peer reflexive candidate from STUN message");
 		}
 	}
 
-	agent_stun_entry_t *entry = NULL;
 	if (STUN_IS_RESPONSE(msg->msg_class)) {
 		JLOG_VERBOSE("STUN message is a response, looking for transaction ID");
-		entry = agent_find_entry_from_transaction_id(agent, msg->transaction_id);
 		if (!entry) {
 			JLOG_DEBUG("No STUN entry matching transaction ID, ignoring");
 			return -1;
@@ -1405,9 +1434,16 @@ int agent_dispatch_stun(juice_agent_t *agent, void *buf, size_t size, stun_messa
 		// Message was verified earlier, no need to re-verify
 		if (entry->type == AGENT_STUN_ENTRY_TYPE_CHECK && !msg->has_integrity &&
 		    (msg->msg_class == STUN_CLASS_REQUEST || msg->msg_class == STUN_CLASS_RESP_SUCCESS)) {
+			++agent->ice_diagnostics.binding_auth_failures;
 			JLOG_WARN("Missing integrity in STUN Binding message from remote peer, ignoring");
 			return -1;
 		}
+		if (check_response && binding_authenticated && !entry->transaction_id_expired &&
+		    src && addr_record_is_equal(src, &entry->record, true) &&
+		    ((!entry->relay_entry && !relayed) ||
+		     (entry->relay_entry && relayed &&
+		      addr_record_is_equal(relayed, &entry->relay_entry->relayed, true))))
+			++agent->ice_diagnostics.check_responses_authenticated;
 		return agent_process_stun_binding(agent, msg, entry, src, relayed);
 
 	case STUN_METHOD_ALLOCATE:
@@ -1827,6 +1863,14 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 		return -1;
 	}
 
+	/* Consent/keepalive requests do not describe initial connectivity checks.
+	 * Count the inner CHECK once, never the TURN wrapper or SERVER probes. */
+	const bool count_check = entry->type == AGENT_STUN_ENTRY_TYPE_CHECK &&
+	                         msg_class == STUN_CLASS_REQUEST &&
+	                         entry->state != AGENT_STUN_ENTRY_STATE_SUCCEEDED_KEEPALIVE;
+	if (count_check)
+		++agent->ice_diagnostics.check_send_attempts;
+
 	if (entry->relay_entry) {
 		// The datagram must be sent through the relay
 		JLOG_DEBUG("Sending STUN message via relay");
@@ -1837,6 +1881,11 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 			ret = agent_relay_send(agent, entry->relay_entry, &entry->record, buffer, size, 0);
 
 		if (ret < 0) {
+			if (count_check) {
+				++agent->ice_diagnostics.check_send_errors;
+				if (ret == -SENETUNREACH)
+					++agent->ice_diagnostics.network_unreachable_errors;
+			}
 			JLOG_WARN("STUN message send via relay failed");
 			return -1;
 		}
@@ -1846,6 +1895,11 @@ int agent_send_stun_binding(juice_agent_t *agent, agent_stun_entry_t *entry, stu
 	// Direct send
 	int ret = agent_direct_send(agent, &entry->record, buffer, size, 0);
 	if (ret < 0) {
+		if (count_check) {
+			++agent->ice_diagnostics.check_send_errors;
+			if (ret == -SENETUNREACH)
+				++agent->ice_diagnostics.network_unreachable_errors;
+		}
 		if (ret == -SENETUNREACH)
 			JLOG_INFO("STUN binding failed: Network unreachable");
 		else
@@ -2164,9 +2218,10 @@ int agent_send_turn_create_permission_request(juice_agent_t *agent, agent_stun_e
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
+	int ret = agent_direct_send(agent, &entry->record, buffer, size, ds);
+	if (ret < 0) {
 		JLOG_WARN("STUN message send failed");
-		return -1;
+		return ret;
 	}
 	return 0;
 }
@@ -2272,9 +2327,10 @@ int agent_send_turn_channel_bind_request(juice_agent_t *agent, agent_stun_entry_
 		JLOG_ERROR("STUN message write failed");
 		return -1;
 	}
-	if (agent_direct_send(agent, &entry->record, buffer, size, ds) < 0) {
+	int ret = agent_direct_send(agent, &entry->record, buffer, size, ds);
+	if (ret < 0) {
 		JLOG_WARN("STUN message send failed");
-		return -1;
+		return ret;
 	}
 	return 0;
 }
@@ -2674,7 +2730,8 @@ void agent_update_pac_timer(juice_agent_t *agent) {
 	// mentioned above.
 	if (*agent->remote.ice_ufrag != '\0' && agent->gathering_done) {
 		JLOG_INFO("Connectivity timer started");
-		agent->pac_timestamp = current_timestamp() + ICE_PAC_TIMEOUT;
+		agent->pac_timestamp = current_timestamp() +
+		                       (agent->custom_pac_timeout_ms ? agent->custom_pac_timeout_ms : ICE_PAC_TIMEOUT);
 	}
 }
 

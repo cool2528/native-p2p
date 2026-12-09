@@ -29,6 +29,45 @@ extern "C" {
  */
 JUICE_EXPORT int p2p_juice_set_relay_only(juice_agent_t *agent, bool enabled);
 
+/*
+ * Per-agent ICE PAC timeout, configured before gathering/remote pairs.
+ * Zero restores the upstream default (39500 ms); otherwise 1000..1800000 ms.
+ * Serialize with gathering/destruction, as for p2p_juice_set_relay_only.
+ * JUICE_ERR_INVALID: NULL agent or out-of-range timeout.
+ * JUICE_ERR_FAILED: gathering started or candidate pairs already exist.
+ */
+JUICE_EXPORT int p2p_juice_set_pac_timeout(juice_agent_t *agent, uint32_t timeout_ms);
+
+/* Agent-wide ICE check metadata only; no addresses, credentials or packet data.
+ * check_send_attempts counts CHECK request send operations, not delivered wire
+ * packets. A TURN permission/channel setup failure can abort an operation before
+ * its inner Binding request is sent. Negative socket errors are preserved. */
+typedef struct p2p_juice_ice_diagnostics {
+	uint64_t check_send_attempts;
+	uint64_t check_send_errors;
+	uint64_t network_unreachable_errors;
+	uint64_t binding_requests_received;
+	uint64_t binding_requests_authenticated;
+	uint64_t check_responses_received;
+	uint64_t check_responses_authenticated;
+	uint64_t binding_auth_failures;
+	uint32_t candidate_pairs;
+	uint32_t failed_candidate_pairs;
+	uint32_t pac_timeout_ms;
+	uint16_t local_port;
+} p2p_juice_ice_diagnostics_t;
+
+/*
+ * Consistent snapshot under the connection lock. Binding request counts cover
+ * the entire agent, not solely a selected peer. CHECK response counts exclude
+ * ordinary STUN SERVER responses. local_port is the first resolved HOST port,
+ * or zero before one exists. pac_timeout_ms always reports the effective value.
+ * JUICE_ERR_INVALID: NULL agent or output. Counters start at zero.
+ * Do not call from callbacks holding the agent lock; serialize destruction.
+ */
+JUICE_EXPORT int p2p_juice_get_ice_diagnostics(juice_agent_t *agent,
+                                             p2p_juice_ice_diagnostics_t *out);
+
 /* Lifetime limit per agent; completed and failed entries are not recycled. */
 #define P2P_JUICE_MAX_STUN_PROBES 8
 

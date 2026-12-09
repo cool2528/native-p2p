@@ -135,13 +135,17 @@ void help() {
            "  --stun-test             standalone STUN test; no role, room, key or signaling required\n"
            "                          default server: stun.cloudflare.com:3478; timeout bounds UDP "
            "wait\n"
-           "  --manual --role offer|answer   copy codes directly; no signaling server or PSK setup\n"
+           "  --version                     print runtime version and capabilities\n"
+           "  --manual --role offer|answer   copy codes; answer automatically waits, no go required\n"
+           "  --wait-go                     opt in to the old manual go confirmation\n"
            "  --pairing-timeout 15..1800     manual input deadline, default 600 seconds\n"
            "  --gather-timeout 1..60        manual candidate gathering deadline, default 30\n"
            "  --no-stun                     manual LAN-only test; default uses Cloudflare STUN\n";
 }
 int run(const Args &args) {
     args.validate({"--help",
+                   "--version",
+                   "--wait-go",
                    "--gen-key",
                    "--role",
                    "--room",
@@ -173,10 +177,19 @@ int run(const Args &args) {
         help();
         return 0;
     }
+    if (args.has("--version")) {
+        std::cout << "NativeP2P " << NATIVEP2P_APP_VERSION
+                  << " (manual-auto, ice-diagnostics, stun-test)" << std::endl;
+        return 0;
+    }
     if (args.has("--stun-test"))
         return run_stun_probe(args);
-    if (args.has("--manual"))
+    if (args.has("--manual")) {
+        event("runtime_version",
+              "\"application\":\"NativeP2P\",\"version\":" + json_string(NATIVEP2P_APP_VERSION) +
+                  ",\"manual_auto\":true,\"ice_diagnostics\":true");
         return run_manual_pair(args);
+    }
     if (args.has("--gen-key")) {
         auto k = random_key();
         std::cout << hex(k.data(), k.size()) << std::endl;

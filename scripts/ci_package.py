@@ -37,7 +37,7 @@ def command(args, log='runtime-dependencies.log', cwd=ROOT, run_env=None):
     with tempfile.TemporaryFile() as output:
         result = subprocess.run(list(map(str, args)), cwd=cwd, env=run_env or env,
                                 stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
-                                timeout=60)
+                                timeout=120)
         output.seek(0)
         data = output.read()
     with (REPORTS / log).open('ab') as stream:
@@ -127,8 +127,8 @@ if not a.smoke_only:
     if not stun_tests['pass'] or len(stun_tests['tests']) != 7:
         raise RuntimeError('All seven standalone STUN regression cases must pass before packaging')
     manual_tests = json.loads((REPORTS / 'manual/results.json').read_text(encoding='utf-8'))
-    if not manual_tests['pass'] or len(manual_tests['tests']) != 5 or manual_tests['children_running']:
-        raise RuntimeError('All five no-signaling manual pairing cases must pass before packaging')
+    if not manual_tests['pass'] or len(manual_tests['tests']) != 9 or manual_tests['children_running']:
+        raise RuntimeError('All nine no-signaling manual pairing cases must pass before packaging')
     if a.openssl_cli is None or not a.openssl_cli.is_file() or a.openssl_license is None or not a.openssl_license.is_file():
         raise RuntimeError('The bundled static OpenSSL CLI and its license are required')
     staging = OUT / 'stage' / NAME
@@ -159,6 +159,9 @@ if not a.smoke_only:
     shutil.copytree(ROOT / 'docs', staging / 'docs')
     shutil.copytree(ROOT / 'config', staging / 'config')
     revision = command(['git', 'rev-parse', 'HEAD']).strip()
+    application_version = command([a.build_dir / 'bin' / ('p2p_peer' + SUFFIX), '--version']).strip()
+    if application_version != 'NativeP2P 0.2.0 (manual-auto, ice-diagnostics, stun-test)':
+        raise RuntimeError('Runtime version/capabilities differ from the expected automatic manual build')
     dependency_record = env.get('NATIVEP2P_OPENSSL_RECORD')
     record = json.loads(Path(dependency_record).read_text(encoding='utf-8')) if dependency_record else {}
     info = {'format': 'NativeP2PBuild/v1', 'platform': a.platform, 'git_revision': revision,
@@ -166,7 +169,8 @@ if not a.smoke_only:
             'os_observed': platform.platform(), 'openssl': record,
             'openssl_version': command([openssl, 'version']).strip(),
             'dependencies': observations, 'integration_cases_passed': 11,
-            'standalone_stun_cases_passed': 7, 'manual_pairing_cases_passed': 5,
+            'standalone_stun_cases_passed': 7, 'manual_pairing_cases_passed': 9,
+            'application_version': application_version,
             'macos_deployment_target': '12.0' if a.platform.startswith('macos-') else None,
             'linux_build_baseline': 'Ubuntu 22.04 / glibc 2.35' if a.platform.startswith('linux-') else None,
             'macos_signature': 'ad-hoc, not notarized' if a.platform.startswith('macos-') else None}
@@ -207,13 +211,20 @@ else:
             isolated['TEMP'] = str(test_tmp)
             isolated['TMP'] = str(test_tmp)
         checks = []
-        for name, arguments in [('p2p_peer', ['--help']), ('p2p_signal', ['--help']),
+        for name, arguments in [('p2p_peer', ['--help']), ('p2p_peer', ['--version']), ('p2p_signal', ['--help']),
                                 ('p2p_ice_server', ['--help']), ('openssl', ['version']), ('p2p_tests', [])]:
             path = bundle / 'bin' / (name + SUFFIX)
             if not SUFFIX and not os.access(path, os.X_OK):
                 raise RuntimeError('The tar archive lost executable permissions')
-            command([path, *arguments], 'artifact-smoke.log', bundle, isolated)
-            checks.append({'program': name, 'status': 'PASS'})
+            output = command([path, *arguments], 'artifact-smoke.log', bundle, isolated)
+            if name == 'p2p_peer' and arguments == ['--help']:
+                if not all(option in output for option in ('--manual', '--wait-go', '--stun-test', '--version')):
+                    raise RuntimeError('Extracted peer help is missing required automatic manual options')
+            if name == 'p2p_peer' and arguments == ['--version']:
+                metadata = json.loads((bundle / 'BUILDINFO.json').read_text(encoding='utf-8'))
+                if output.strip() != metadata['application_version'] or 'manual-auto, ice-diagnostics' not in output:
+                    raise RuntimeError('Extracted runtime version does not match this artifact metadata')
+            checks.append({'program': name, 'arguments': arguments, 'status': 'PASS'})
         report = {'status': 'PASS', 'archive_sha256': sha(ARCHIVE), 'platform': a.platform,
                   'checksums': 'PASS', 'checks': checks}
         (REPORTS / 'artifact-smoke.json').write_text(json.dumps(report, indent=2) + '\n', encoding='utf-8')

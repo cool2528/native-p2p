@@ -28,6 +28,47 @@ JUICE_EXPORT int p2p_juice_set_relay_only(juice_agent_t *agent, bool enabled) {
 	return JUICE_ERR_SUCCESS;
 }
 
+JUICE_EXPORT int p2p_juice_set_pac_timeout(juice_agent_t *agent, uint32_t timeout_ms) {
+	if (!agent || (timeout_ms != 0 && (timeout_ms < 1000 || timeout_ms > 1800000)))
+		return JUICE_ERR_INVALID;
+
+	/* Configuration is serialized by the caller, as for relay-only policy. */
+	conn_lock(agent);
+	if (agent->conn_impl || agent->state != JUICE_STATE_DISCONNECTED ||
+	    agent->candidate_pairs_count != 0) {
+		conn_unlock(agent);
+		return JUICE_ERR_FAILED;
+	}
+	agent->custom_pac_timeout_ms = timeout_ms;
+	conn_unlock(agent);
+	return JUICE_ERR_SUCCESS;
+}
+
+JUICE_EXPORT int p2p_juice_get_ice_diagnostics(juice_agent_t *agent,
+                                             p2p_juice_ice_diagnostics_t *out) {
+	if (!agent || !out)
+		return JUICE_ERR_INVALID;
+
+	conn_lock(agent);
+	*out = agent->ice_diagnostics;
+	out->candidate_pairs = (uint32_t)agent->candidate_pairs_count;
+	out->failed_candidate_pairs = 0;
+	for (int i = 0; i < agent->candidate_pairs_count; ++i)
+		if (agent->candidate_pairs[i].state == ICE_CANDIDATE_PAIR_STATE_FAILED)
+			++out->failed_candidate_pairs;
+	out->pac_timeout_ms = agent->custom_pac_timeout_ms ? agent->custom_pac_timeout_ms : ICE_PAC_TIMEOUT;
+	out->local_port = 0;
+	for (int i = 0; i < agent->local.candidates_count; ++i) {
+		const ice_candidate_t *candidate = agent->local.candidates + i;
+		if (candidate->type == ICE_CANDIDATE_TYPE_HOST && candidate->resolved.len) {
+			out->local_port = addr_get_port((const struct sockaddr *)&candidate->resolved.addr);
+			break;
+		}
+	}
+	conn_unlock(agent);
+	return JUICE_ERR_SUCCESS;
+}
+
 /* Parse literals directly: no resolver call and no DNS/network timeout. */
 static int probe_numeric_record(const char *host, uint16_t port, addr_record_t *record) {
 	if (!host || !port || !record)

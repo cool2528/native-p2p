@@ -30,7 +30,7 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 
 ## Actions 自动构建与下载
 
-工作流在推送到 `main`、`pull_request` 和手动 `workflow_dispatch` 时触发，五个 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[5 项无信令手动配对验证](scripts/test_manual_pair.py)，通过后生成测试包：
+工作流在推送到 `main`、`pull_request` 和手动 `workflow_dispatch` 时触发，五个 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[9 项无信令手动配对验证](scripts/test_manual_pair.py)，通过后生成测试包：
 
 | 平台 | runner | Actions artifact | 内层压缩包 |
 | --- | --- | --- | --- |
@@ -116,7 +116,7 @@ Mac（导入 OFFER，生成 ANSWER）：
 ./p2p_peer --manual --role answer --stun stun.cloudflare.com:3478 --result manual-macos.json
 ```
 
-复制 Windows 输出的完整 OFFER 块给 Mac；Mac 粘贴后把完整 ANSWER 块复制回 Windows。Windows 导入 ANSWER 后，马上在 Mac 输入 `go` 并回车。程序始终复用创建配对码时的同一个 ICE socket；复制阶段默认等待 600 秒，STUN 保活继续运行。配对码携带本次临时凭据，仅私下发给对方。完整步骤、TURN 选项和结果判读见[手动配对说明](docs/manual-pairing.md)。
+先执行 `p2p_peer --version` 确认是 `NativeP2P 0.2.0 (manual-auto, ice-diagnostics, stun-test)`。复制 Windows 输出的完整 OFFER 块给 Mac；Mac 粘贴后把完整 ANSWER 块复制回 Windows。新版 Mac 自动等待并检查，不用输入 `go`。程序始终复用创建配对码时的同一个 ICE socket；复制阶段默认等待 600 秒，STUN 保活继续运行。默认绑定 IPv4；每 5 秒输出无密码的 `ice_diagnostics` 计数，最终结果同时保留该快照。配对码携带本次临时凭据，仅私下发给对方。完整步骤、TURN 选项和结果判读见[手动配对说明](docs/manual-pairing.md)。
 
 ## 本机双端示例
 

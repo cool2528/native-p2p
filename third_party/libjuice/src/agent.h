@@ -154,6 +154,8 @@ struct juice_agent {
 
 	uint64_t ice_tiebreaker;
 	timestamp_t pac_timestamp; // Patiently Awaiting Connectivity timer
+	uint32_t custom_pac_timeout_ms; // Zero preserves the upstream PAC default.
+	p2p_juice_ice_diagnostics_t ice_diagnostics; // Written under the agent connection lock.
 	timestamp_t nomination_timestamp;
 	bool gathering_done;
 	bool relay_only; // Initialization-only extension policy; default false.
