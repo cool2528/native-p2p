@@ -1,6 +1,7 @@
 #include "p2p/crypto.hpp"
 #include "p2p/punch.hpp"
 #include "p2p/signaling.hpp"
+#include "p2p/stun_probe.hpp"
 #include "p2p/util.hpp"
 #include "p2p/wire.hpp"
 #include <algorithm>
@@ -129,7 +130,10 @@ void help() {
            "  --linear-budget 1..50 --random-budget 1..100\n"
            "  --relay-only            enforce relayed local ICE pairs; disables predictions\n"
            "  --timeout SECONDS --rounds N --result FILE\n"
-           "  --gen-key               print a new random 256-bit room key\n";
+           "  --gen-key               print a new random 256-bit room key\n"
+           "  --stun-test             standalone STUN test; no role, room, key or signaling required\n"
+           "                          default server: stun.cloudflare.com:3478; timeout bounds UDP "
+           "wait\n";
 }
 int run(const Args &args) {
     args.validate({"--help",          "--gen-key",       "--role",       "--room",
@@ -137,11 +141,13 @@ int run(const Args &args) {
                    "--key-env",       "--token-env",     "--stun",       "--turn",
                    "--turn-user-env", "--turn-pass-env", "--bind",       "--mode",
                    "--linear-budget", "--random-budget", "--relay-only", "--timeout",
-                   "--rounds",        "--result",        "--verbose"});
+                   "--rounds",        "--result",        "--verbose",    "--stun-test"});
     if (args.has("--help")) {
         help();
         return 0;
     }
+    if (args.has("--stun-test"))
+        return run_stun_probe(args);
     if (args.has("--gen-key")) {
         auto k = random_key();
         std::cout << hex(k.data(), k.size()) << std::endl;

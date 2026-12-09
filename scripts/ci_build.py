@@ -162,3 +162,5 @@ else:
          '--output-junit', REPORTS / 'ctest.xml'], 'ctest.log')
     run([sys.executable, ROOT / 'scripts/integration.py', '--bin', a.build_dir / 'bin',
          '--out', REPORTS / 'integration', '--openssl', a.openssl_cli], 'integration.log')
+    run([sys.executable, ROOT / 'scripts/test_stun_probe.py', '--bin', a.build_dir / 'bin',
+         '--out', REPORTS / 'stun-probe-tests.json'], 'stun-probe-tests.log')

@@ -2,6 +2,8 @@
 
 ## 未发布
 
+- 新增 `p2p_peer --stun-test` 独立检测，无需角色、房间、密钥或信令，默认测试 Cloudflare 免费 STUN。
+- 新增七项独立 STUN 回归，覆盖正确映射、无响应、错误事务、错误源、畸形响应、DNS 错误及 peer 参数误用。
 - 新增 GitHub Actions 五平台原生构建：Windows x64、macOS ARM64/x64、Linux x64/ARM64。
 - 固定并核对 OpenSSL 源码提交，使用静态 TLS 依赖生成便携测试包。
 - 自动执行 CTest、11 项本机集成、归档校验及解包后的运行测试。

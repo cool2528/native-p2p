@@ -123,6 +123,9 @@ if not a.smoke_only:
     integration = json.loads((REPORTS / 'integration/results.json').read_text(encoding='utf-8'))
     if not integration['pass'] or len(integration['tests']) != 11 or any(child['running'] for child in integration['children']):
         raise RuntimeError('All 11 local integration cases must pass before runtime packaging')
+    stun_tests = json.loads((REPORTS / 'stun-probe-tests.json').read_text(encoding='utf-8'))
+    if not stun_tests['pass'] or len(stun_tests['tests']) != 7:
+        raise RuntimeError('All seven standalone STUN regression cases must pass before packaging')
     if a.openssl_cli is None or not a.openssl_cli.is_file() or a.openssl_license is None or not a.openssl_license.is_file():
         raise RuntimeError('The bundled static OpenSSL CLI and its license are required')
     staging = OUT / 'stage' / NAME
@@ -160,6 +163,7 @@ if not a.smoke_only:
             'os_observed': platform.platform(), 'openssl': record,
             'openssl_version': command([openssl, 'version']).strip(),
             'dependencies': observations, 'integration_cases_passed': 11,
+            'standalone_stun_cases_passed': 7,
             'macos_deployment_target': '12.0' if a.platform.startswith('macos-') else None,
             'linux_build_baseline': 'Ubuntu 22.04 / glibc 2.35' if a.platform.startswith('linux-') else None,
             'macos_signature': 'ad-hoc, not notarized' if a.platform.startswith('macos-') else None}

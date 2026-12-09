@@ -79,6 +79,26 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ```
 
+## 只测试免费 STUN，无需信令
+
+在包的 `bin/` 目录执行：
+
+Windows：
+
+```powershell
+.\p2p_peer.exe --stun-test --stun stun.cloudflare.com:3478 --timeout 10 --result stun-windows.json
+```
+
+macOS / Linux：
+
+```bash
+./p2p_peer --stun-test --stun stun.cloudflare.com:3478 --timeout 10 --result stun-macos.json
+```
+
+独立检测不需要 `--role`、`--room`、PSK 或信令地址；支持解析服务器域名。返回 `status="PASS"` 时，`mappings` 中的 `mapped_ip`、`mapped_port` 是该 STUN 响应观察到的映射。它只证明本次 UDP Binding 查询成功，不代表两台机器已经直连，也不据此认定完整 NAT 类型。未收到有效响应时退出码为 `2`，DNS/参数错误为 `1`；成功为 `0`。`--timeout` 限制 UDP 等待，DNS 使用系统解析超时。
+
+也可省略 `--stun`，默认检测 Cloudflare 的 `stun.cloudflare.com:3478`。从 `--help` 确认下载版本含 `--stun-test`；旧版本没有这个参数。[Cloudflare 官方 STUN 说明](https://developers.cloudflare.com/realtime/turn/faq/)指出该服务免费，无需 TURN 凭据。
+
 ## 本机双端示例
 
 三个终端进入 `build/bin/`。终端 1 启动本机信令：
