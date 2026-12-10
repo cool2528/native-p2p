@@ -80,3 +80,129 @@ jobs:
             build-actions/Testing/Temporary/LastTest.log
           if-no-files-found: ignore
           retention-days: 14
+
+  android:
+    name: android-${{ matrix.abi }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - abi: arm64-v8a
+            openssl_target: android-arm64
+          - abi: x86_64
+            openssl_target: android-x86_64
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e96cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Android NDK r27
+        run: |
+          curl -sL -o "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK=$RUNNER_TEMP/android-ndk-r27" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+      - name: Build pinned static OpenSSL for Android
+        run: |
+          git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-src"
+          cd "$RUNNER_TEMP/openssl-src"
+          perl Configure ${{ matrix.openssl_target }} no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-android" --openssldir="$RUNNER_TEMP/openssl-android/ssl" \
+            > configure.log 2>&1 || { tail -30 configure.log; exit 1; }
+          make -j"$(nproc)" build_sw > build.log 2>&1 || { grep -E "Error|error:" build.log | head -20; exit 1; }
+          make install_sw > install.log 2>&1
+          ls -lh "$RUNNER_TEMP/openssl-android/lib/libssl.a" "$RUNNER_TEMP/openssl-android/lib/libcrypto.a"
+      - name: Configure and build libnativep2p.so
+        run: |
+          mkdir -p ci-logs
+          cmake -S . -B build-android \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=${{ matrix.abi }} -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl-android" \
+            -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-android/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-android/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-android/lib/libssl.a" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; exit 1; }
+          cmake --build build-android --target nativep2p -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; exit 1; }
+          file build-android/libnativep2p.so
+          count=$("$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-android/libnativep2p.so | grep -c "Java_com_nativep2p_NativeP2P_native")
+          echo "JNI exports: $count"
+          test "$count" -ge 9
+      - name: Upload Android library
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nativep2p-android-${{ matrix.abi }}
+          path: build-android/libnativep2p.so
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: diagnostics-android-${{ matrix.abi }}
+          path: ci-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  ios:
+    name: ios-arm64
+    runs-on: macos-15
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e96cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Build pinned static OpenSSL for iOS
+        run: |
+          git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-src"
+          cd "$RUNNER_TEMP/openssl-src"
+          perl Configure ios64-xcrun no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-ios" --openssldir="$RUNNER_TEMP/openssl-ios/ssl" \
+            > configure.log 2>&1 || { tail -30 configure.log; exit 1; }
+          make -j"$(sysctl -n hw.ncpu)" build_sw > build.log 2>&1 || { grep -E "Error|error:" build.log | head -20; exit 1; }
+          make install_sw > install.log 2>&1
+          ls -lh "$RUNNER_TEMP/openssl-ios/lib/libssl.a" "$RUNNER_TEMP/openssl-ios/lib/libcrypto.a"
+      - name: Configure and build core for iOS
+        run: |
+          mkdir -p ci-logs
+          cmake -S . -B build-ios \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl-ios" \
+            -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-ios/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-ios/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-ios/lib/libssl.a" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; exit 1; }
+          cmake --build build-ios --target p2p_capi -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; exit 1; }
+          find build-ios -name "libp2p_capi.a" -exec ls -lh {} +
+          find build-ios -name "libjuice*.a" -exec ls -lh {} +
+      - name: Type-check Swift wrapper
+        run: |
+          xcrun swiftc -typecheck -import-objc-header include/nativep2p/nativep2p.h \
+            platform/ios/NativeP2P.swift > ci-logs/swift-typecheck.log 2>&1 || { cat ci-logs/swift-typecheck.log; exit 1; }
+          echo "swift typecheck OK"
+      - name: Upload iOS core archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nativep2p-ios-arm64
+          path: build-ios/**/libp2p_capi.a
+          if-no-files-found: error
+          retention-days: 30
+      - name: Upload diagnostics
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: diagnostics-ios-arm64
+          path: ci-logs/*.log
+          if-no-files-found: ignore
+          retention-days: 14
