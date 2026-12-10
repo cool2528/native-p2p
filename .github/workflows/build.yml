@@ -109,6 +109,9 @@ jobs:
           echo "$RUNNER_TEMP/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
       - name: Build pinned static OpenSSL for Android
         run: |
+          export ANDROID_NDK_ROOT="$ANDROID_NDK"
+          export PATH="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          which clang
           git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-src"
           cd "$RUNNER_TEMP/openssl-src"
           perl Configure ${{ matrix.openssl_target }} no-shared no-tests \
@@ -182,7 +185,7 @@ jobs:
             -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-ios/include" \
             -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-ios/lib/libcrypto.a" \
             -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-ios/lib/libssl.a" \
-            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; echo "::error::IOS CMAKE CONFIGURE: $(tail -3 ci-logs/configure.log | tr '\n\r' '  ')"; exit 1; }
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -40 ci-logs/configure.log; echo "::error::IOS CMAKE CONFIGURE: $(grep -A4 'CMake Error' ci-logs/configure.log | head -8 | tr '\n\r' '  ')"; exit 1; }
           cmake --build build-ios --target p2p_capi -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; echo "::error::IOS CMAKE BUILD: $(grep -E 'error:' ci-logs/build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
           find build-ios -name "libp2p_capi.a" -exec ls -lh {} +
           find build-ios -name "libjuice*.a" -exec ls -lh {} +
