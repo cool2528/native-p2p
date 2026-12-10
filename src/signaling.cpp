@@ -706,17 +706,15 @@ private:
         client.closing = true;
         client.close_deadline = Clock::now() + kCloseTimeout;
         drop_held(client);
-        // An in-flight TLS write must retain its exact buffer and length on retry.
-        const bool keep_front = !client.outgoing.empty() &&
-                                (client.write_retry || client.outgoing.front().offset != 0);
-        while (client.outgoing.size() > (keep_front ? 1U : 0U)) {
-            account_remove(client, client.outgoing.back().wire.size());
-            client.outgoing.pop_back();
-        }
-        if (!notify || !client.transport.handshake_done || client.transport.fatal ||
-            !enqueue(client, wire_frame(error_frame(error)))) {
+        // Keep already-queued app frames ahead of the error frame: dropping
+        // them would let PEER_LEFT overtake an in-flight peer frame (e.g. an
+        // auth hello), changing the peer's observed failure stage by race.
+        // The closing pump still bounds the flush by close_deadline.
+        if (!notify || !client.transport.handshake_done || client.transport.fatal) {
             client.transport.fatal = true;
             client.transport.close(); client.dead = true;
+        } else if (!enqueue(client, wire_frame(error_frame(error)))) {
+            // Queue full: flush what is queued by the deadline, close without error.
         }
     }
     void fail(Client& client, std::string_view error, bool notify = true) {
