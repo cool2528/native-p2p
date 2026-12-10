@@ -89,9 +89,12 @@ if(WIN32 AND DEFINED OPENSSL_ROOT_DIR AND NOT OPENSSL_USE_STATIC_LIBS)
 endif()
 enable_testing()
 add_test(NAME strategy_crypto_protocol_ice COMMAND p2p_tests)
-# The delayed ICE diagnostic case deliberately waits beyond the original 39.5s PAC.
-set_tests_properties(strategy_crypto_protocol_ice PROPERTIES TIMEOUT 120)
-install(TARGETS p2p_peer p2p_signal p2p_ice_server p2p_sdk_demo RUNTIME DESTINATION bin)
+# The delayed ICE diagnostic case deliberately waits beyond the original 39.5s PAC,
+# and the session-engine suites add loopback stream/LAN exchanges on top.
+set_tests_properties(strategy_crypto_protocol_ice PROPERTIES TIMEOUT 300)
+if(NOT IOS AND NOT ANDROID)
+    install(TARGETS p2p_peer p2p_signal p2p_ice_server p2p_sdk_demo RUNTIME DESTINATION bin)
+endif()
 if(ANDROID)
     # libnativep2p.so: C ABI + JNI bridge for the Android package.
     add_library(nativep2p SHARED src/nativep2p_capi.cpp platform/android/src/main/cpp/nativep2p_jni.cpp)
