@@ -113,8 +113,8 @@ jobs:
           cd "$RUNNER_TEMP/openssl-src"
           perl Configure ${{ matrix.openssl_target }} no-shared no-tests \
             --prefix="$RUNNER_TEMP/openssl-android" --openssldir="$RUNNER_TEMP/openssl-android/ssl" \
-            > configure.log 2>&1 || { tail -30 configure.log; exit 1; }
-          make -j"$(nproc)" build_sw > build.log 2>&1 || { grep -E "Error|error:" build.log | head -20; exit 1; }
+            > configure.log 2>&1 || { tail -30 configure.log; echo "::error::ANDROID OPENSSL CONFIGURE: $(tail -3 configure.log | tr '\n\r' '  ')"; exit 1; }
+          make -j"$(nproc)" build_sw > build.log 2>&1 || { grep -E "Error|error:" build.log | head -20; echo "::error::ANDROID OPENSSL BUILD: $(grep -E 'Error|error:' build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
           make install_sw > install.log 2>&1
           ls -lh "$RUNNER_TEMP/openssl-android/lib/libssl.a" "$RUNNER_TEMP/openssl-android/lib/libcrypto.a"
       - name: Configure and build libnativep2p.so
@@ -128,8 +128,8 @@ jobs:
             -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-android/include" \
             -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-android/lib/libcrypto.a" \
             -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-android/lib/libssl.a" \
-            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; exit 1; }
-          cmake --build build-android --target nativep2p -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; exit 1; }
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; echo "::error::ANDROID CMAKE CONFIGURE: $(tail -3 ci-logs/configure.log | tr '\n\r' '  ')"; exit 1; }
+          cmake --build build-android --target nativep2p -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; echo "::error::ANDROID CMAKE BUILD: $(grep -E 'error:' ci-logs/build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
           file build-android/libnativep2p.so
           count=$("$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-android/libnativep2p.so | grep -c "Java_com_nativep2p_NativeP2P_native")
           echo "JNI exports: $count"
@@ -182,14 +182,14 @@ jobs:
             -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-ios/include" \
             -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-ios/lib/libcrypto.a" \
             -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-ios/lib/libssl.a" \
-            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; exit 1; }
-          cmake --build build-ios --target p2p_capi -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; exit 1; }
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/configure.log 2>&1 || { tail -30 ci-logs/configure.log; echo "::error::IOS CMAKE CONFIGURE: $(tail -3 ci-logs/configure.log | tr '\n\r' '  ')"; exit 1; }
+          cmake --build build-ios --target p2p_capi -j > ci-logs/build.log 2>&1 || { grep -E "error:" ci-logs/build.log | head -30; echo "::error::IOS CMAKE BUILD: $(grep -E 'error:' ci-logs/build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
           find build-ios -name "libp2p_capi.a" -exec ls -lh {} +
           find build-ios -name "libjuice*.a" -exec ls -lh {} +
       - name: Type-check Swift wrapper
         run: |
           xcrun swiftc -typecheck -import-objc-header include/nativep2p/nativep2p.h \
-            platform/ios/NativeP2P.swift > ci-logs/swift-typecheck.log 2>&1 || { cat ci-logs/swift-typecheck.log; exit 1; }
+            platform/ios/NativeP2P.swift > ci-logs/swift-typecheck.log 2>&1 || { cat ci-logs/swift-typecheck.log; echo "::error::SWIFT TYPECHECK: $(head -3 ci-logs/swift-typecheck.log | tr '\n\r' '  ')"; exit 1; }
           echo "swift typecheck OK"
       - name: Upload iOS core archive
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
