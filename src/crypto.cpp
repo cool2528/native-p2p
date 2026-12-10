@@ -135,6 +135,150 @@ std::optional<Key> verify_auth_hello(const Key &psk, std::string_view room, bool
         return {};
     return nonce;
 }
+namespace {
+using PkeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
+PkeyPtr raw_pkey(int id, const std::uint8_t *data, std::size_t size, bool priv) {
+    EVP_PKEY *raw = priv ? EVP_PKEY_new_raw_private_key(id, nullptr, data, size)
+                         : EVP_PKEY_new_raw_public_key(id, nullptr, data, size);
+    if (!raw)
+        throw std::runtime_error("Raw key import failed");
+    return PkeyPtr(raw, &EVP_PKEY_free);
+}
+Key raw_public(const EVP_PKEY *key) {
+    Key out{};
+    std::size_t size = out.size();
+    if (EVP_PKEY_get_raw_public_key(key, out.data(), &size) != 1 || size != out.size())
+        throw std::runtime_error("Raw public key export failed");
+    return out;
+}
+Bytes hello_v2_transcript(std::string_view room, bool offer, const Key &eph, const Key &nonce,
+                          const std::array<std::uint8_t, 32> &identity_pub) {
+    const std::string domain = "native-p2p-x25519-v2";
+    Bytes out(domain.begin(), domain.end());
+    out.push_back(1);
+    append_u32(out, static_cast<std::uint32_t>(room.size()));
+    out.insert(out.end(), room.begin(), room.end());
+    out.push_back(offer ? 1 : 2);
+    out.insert(out.end(), eph.begin(), eph.end());
+    out.insert(out.end(), nonce.begin(), nonce.end());
+    out.insert(out.end(), identity_pub.begin(), identity_pub.end());
+    return out;
+}
+std::array<std::uint8_t, 64> ed_sign(const std::array<std::uint8_t, 32> &seed, const Bytes &data) {
+    auto key = raw_pkey(EVP_PKEY_ED25519, seed.data(), seed.size(), true);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestSignInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1)
+        throw std::runtime_error("Ed25519 sign init failed");
+    std::array<std::uint8_t, 64> sig{};
+    std::size_t size = sig.size();
+    if (EVP_DigestSign(ctx.get(), sig.data(), &size, data.data(), data.size()) != 1 || size != sig.size())
+        throw std::runtime_error("Ed25519 sign failed");
+    return sig;
+}
+bool ed_verify(const std::array<std::uint8_t, 32> &pub, const Bytes &data, const std::uint8_t *sig,
+               std::size_t sig_size) {
+    auto key = raw_pkey(EVP_PKEY_ED25519, pub.data(), pub.size(), false);
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), &EVP_MD_CTX_free);
+    if (!ctx || EVP_DigestVerifyInit(ctx.get(), nullptr, nullptr, nullptr, key.get()) != 1)
+        return false;
+    return EVP_DigestVerify(ctx.get(), sig, sig_size, data.data(), data.size()) == 1;
+}
+} // namespace
+
+IdentityKeys identity_from_seed(const std::array<std::uint8_t, 32> &seed) {
+    auto key = raw_pkey(EVP_PKEY_ED25519, seed.data(), seed.size(), true);
+    IdentityKeys out;
+    out.seed = seed;
+    const auto pub = raw_public(key.get());
+    std::copy(pub.begin(), pub.end(), out.public_key.begin());
+    return out;
+}
+IdentityKeys generate_identity() {
+    std::array<std::uint8_t, 32> seed{};
+    require(RAND_bytes(seed.data(), static_cast<int>(seed.size())), "CSPRNG failed");
+    return identity_from_seed(seed);
+}
+EphemeralKeys generate_x25519() {
+    EphemeralKeys out;
+    require(RAND_bytes(out.secret.data(), static_cast<int>(out.secret.size())), "CSPRNG failed");
+    auto key = raw_pkey(EVP_PKEY_X25519, out.secret.data(), out.secret.size(), true);
+    out.public_key = raw_public(key.get());
+    return out;
+}
+Key x25519_shared(const Key &secret, const Key &peer_public) {
+    if (std::all_of(peer_public.begin(), peer_public.end(), [](std::uint8_t b) { return b == 0; }))
+        throw std::invalid_argument("X25519 peer key is low-order");
+    auto priv = raw_pkey(EVP_PKEY_X25519, secret.data(), secret.size(), true);
+    auto peer = raw_pkey(EVP_PKEY_X25519, peer_public.data(), peer_public.size(), false);
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(EVP_PKEY_CTX_new(priv.get(), nullptr),
+                                                                     &EVP_PKEY_CTX_free);
+    Key out{};
+    std::size_t size = out.size();
+    if (!ctx || EVP_PKEY_derive_init(ctx.get()) != 1 || EVP_PKEY_derive_set_peer(ctx.get(), peer.get()) != 1 ||
+        EVP_PKEY_derive(ctx.get(), out.data(), &size) != 1 || size != out.size() ||
+        std::all_of(out.begin(), out.end(), [](std::uint8_t b) { return b == 0; }))
+        throw std::invalid_argument("X25519 derivation failed");
+    return out;
+}
+Bytes make_auth_hello_v2(const IdentityKeys &identity, const EphemeralKeys &ephemeral,
+                         std::string_view room, bool offer, const Key &nonce) {
+    if (room.empty() || room.size() > 128)
+        throw std::invalid_argument("Room length is invalid");
+    Bytes out{'N', 'P', 'X', '1', 1, static_cast<std::uint8_t>(offer ? 1 : 2)};
+    out.insert(out.end(), ephemeral.public_key.begin(), ephemeral.public_key.end());
+    out.insert(out.end(), nonce.begin(), nonce.end());
+    out.insert(out.end(), identity.public_key.begin(), identity.public_key.end());
+    const auto sig = ed_sign(identity.seed, hello_v2_transcript(room, offer, ephemeral.public_key, nonce,
+                                                               identity.public_key));
+    out.insert(out.end(), sig.begin(), sig.end());
+    return out;
+}
+std::optional<VerifiedHelloV2> verify_auth_hello_v2(const EphemeralKeys &local_ephemeral,
+                                                    std::string_view room, bool expected_offer,
+                                                    const std::array<std::uint8_t, 32> &expected_identity_public,
+                                                    const Bytes &packet) {
+    constexpr std::size_t kSize = 4 + 1 + 1 + 32 + 32 + 32 + 64;
+    if (room.empty() || room.size() > 128 || packet.size() != kSize ||
+        !std::equal(packet.begin(), packet.begin() + 4, "NPX1") || packet[4] != 1 ||
+        packet[5] != (expected_offer ? 1 : 2))
+        return {};
+    Key peer_eph{}, nonce{};
+    std::copy_n(packet.begin() + 6, 32, peer_eph.begin());
+    std::copy_n(packet.begin() + 38, 32, nonce.begin());
+    std::array<std::uint8_t, 32> identity_pub{};
+    std::copy_n(packet.begin() + 70, 32, identity_pub.begin());
+    if (CRYPTO_memcmp(identity_pub.data(), expected_identity_public.data(), 32) != 0)
+        return {};
+    const auto transcript = hello_v2_transcript(room, expected_offer, peer_eph, nonce, identity_pub);
+    if (!ed_verify(identity_pub, transcript, packet.data() + 102, 64))
+        return {};
+    VerifiedHelloV2 out;
+    out.nonce = nonce;
+    try {
+        out.shared_secret = x25519_shared(local_ephemeral.secret, peer_eph);
+    } catch (const std::invalid_argument &) {
+        return {};
+    }
+    return out;
+}
+std::string pairing_sas(const Key &shared, std::string_view room, const Key &offer_ephemeral_public,
+                        const Key &answer_ephemeral_public, const Key &offer_nonce,
+                        const Key &answer_nonce) {
+    Bytes input;
+    const std::string domain = "native-p2p-sas-v1";
+    input.insert(input.end(), domain.begin(), domain.end());
+    append_u32(input, static_cast<std::uint32_t>(room.size()));
+    input.insert(input.end(), room.begin(), room.end());
+    for (const Key *part : {&offer_ephemeral_public, &answer_ephemeral_public, &offer_nonce, &answer_nonce})
+        input.insert(input.end(), part->begin(), part->end());
+    const auto tag = hmac256(shared, input);
+    const std::uint32_t value = (std::uint32_t(tag[0]) << 24 | std::uint32_t(tag[1]) << 16 |
+                                 std::uint32_t(tag[2]) << 8 | tag[3]) %
+                                1000000u;
+    std::string out = std::to_string(value);
+    return std::string(6 - out.size(), '0') + out;
+}
+
 SessionCipher::SessionCipher(const Key &psk, const Key &a, const Key &b, std::string_view room,
                              bool offer)
     : offer_(offer) {

@@ -1,0 +1,173 @@
+#include "nativep2p/nativep2p.h"
+
+#ifndef NATIVEP2P_CAPI_VERSION
+#define NATIVEP2P_CAPI_VERSION "0.2.0"
+#endif
+
+#include "p2p/session.hpp"
+#include <algorithm>
+#include <cstring>
+#include <memory>
+#include <string>
+#include <thread>
+
+namespace {
+thread_local std::string last_error;
+int fail_with(const std::string &message) {
+    last_error = message;
+    return -1;
+}
+std::array<std::uint8_t, 32> parse_hex32(const char *text) {
+    const auto key = p2p::key_from_hex(text);
+    std::array<std::uint8_t, 32> out{};
+    std::copy(key.begin(), key.end(), out.begin());
+    return out;
+}
+} // namespace
+
+struct np2p_engine {
+    std::unique_ptr<p2p::Session> session;
+    np2p_config_t cfg; // shallow copy of function pointers + user (strings owned by SessionConfig)
+};
+
+extern "C" {
+
+const char *np2p_version(void) { return NATIVEP2P_CAPI_VERSION; }
+
+const char *np2p_last_error(void) { return last_error.c_str(); }
+
+np2p_engine_t *np2p_engine_create(const np2p_config_t *config) {
+    auto engine = std::make_unique<np2p_engine>();
+    try {
+        if (!config || !config->room)
+            throw std::invalid_argument("np2p config and room are required");
+        engine->cfg = *config;
+        p2p::SessionConfig cfg;
+        if (config->preset && *config->preset)
+            cfg.sdk = p2p::sdk_preset(p2p::sdk_preset_from_string(config->preset));
+        if (config->signal_host)
+            cfg.signal_host = config->signal_host;
+        if (config->signal_port)
+            cfg.signal_port = config->signal_port;
+        cfg.signal_plain = config->signal_plain != 0;
+        if (config->signal_ca_file)
+            cfg.signal_ca_file = config->signal_ca_file;
+        if (config->signal_server_name)
+            cfg.signal_server_name = config->signal_server_name;
+        if (config->signal_token)
+            cfg.signal_token = config->signal_token;
+        if (config->https_proxy)
+            cfg.https_proxy = config->https_proxy;
+        cfg.room = config->room;
+        cfg.offer = config->offer != 0;
+        if (config->lan_discovery_target)
+            cfg.lan_discovery_target = config->lan_discovery_target;
+        if (config->connect_timeout_seconds > 0)
+            cfg.connect_timeout_seconds = config->connect_timeout_seconds;
+        if (config->transport_reliable_stream)
+            cfg.sdk.transport_mode = p2p::TransportMode::ReliableStream;
+        if (config->psk_hex)
+            cfg.psk = parse_hex32(config->psk_hex);
+        if (config->identity_seed_hex)
+            cfg.identity_seed = parse_hex32(config->identity_seed_hex);
+        if (config->peer_identity_public_hex)
+            cfg.peer_identity_public = parse_hex32(config->peer_identity_public_hex);
+        if (config->turn_host) {
+            const std::string host = config->turn_host;
+            const std::uint16_t port = config->turn_port ? config->turn_port : 3478;
+            const std::string user = config->turn_username ? config->turn_username : "";
+            const std::string pass = config->turn_password ? config->turn_password : "";
+            cfg.sdk.turn_credential_provider = [host, port, user, pass] {
+                return p2p::TurnCredentials{host, port, user, pass};
+            };
+            if (cfg.sdk.relay_mode == p2p::RelayMode::Off)
+                cfg.sdk.relay_mode = p2p::RelayMode::ManagedTurn;
+        }
+        p2p::SessionCallbacks cb;
+        np2p_engine *raw = engine.get();
+        if (config->on_state)
+            cb.on_state = [raw](const std::string &state) { raw->cfg.on_state(raw->cfg.user, state.c_str()); };
+        if (config->on_datagram)
+            cb.on_datagram = [raw](const p2p::Bytes &data) {
+                raw->cfg.on_datagram(raw->cfg.user, data.data(), data.size());
+            };
+        if (config->on_stream_data)
+            cb.on_stream_data = [raw](std::uint32_t id, const p2p::Bytes &data) {
+                raw->cfg.on_stream_data(raw->cfg.user, id, data.data(), data.size());
+            };
+        if (config->on_stream_eof)
+            cb.on_stream_eof = [raw](std::uint32_t id) { raw->cfg.on_stream_eof(raw->cfg.user, id); };
+        if (config->on_path)
+            cb.on_path = [raw](const std::string &path) { raw->cfg.on_path(raw->cfg.user, path.c_str()); };
+        if (config->on_error)
+            cb.on_error = [raw](const std::string &error) { raw->cfg.on_error(raw->cfg.user, error.c_str()); };
+        if (config->confirm_pairing) {
+            cfg.pairing_confirm = [raw](const std::string &sas) {
+                return raw->cfg.confirm_pairing(raw->cfg.user, sas.c_str()) != 0;
+            };
+        }
+        engine->session = std::make_unique<p2p::Session>(std::move(cfg), std::move(cb));
+        return engine.release();
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return nullptr;
+    }
+}
+
+int np2p_engine_start(np2p_engine_t *engine) {
+    if (!engine || !engine->session)
+        return fail_with("engine is null");
+    try {
+        engine->session->start();
+        return 0;
+    } catch (const std::exception &e) {
+        return fail_with(e.what());
+    }
+}
+
+void np2p_engine_stop(np2p_engine_t *engine) {
+    if (engine && engine->session)
+        engine->session->stop();
+}
+
+void np2p_engine_destroy(np2p_engine_t *engine) {
+    if (!engine)
+        return;
+    if (engine->session)
+        engine->session->stop();
+    delete engine;
+}
+
+int np2p_send_datagram(np2p_engine_t *engine, const uint8_t *data, size_t len) {
+    if (!engine || !engine->session || (!data && len != 0))
+        return -1;
+    return engine->session->send_datagram(p2p::Bytes(data, data + len)) ? 0 : -1;
+}
+
+int np2p_stream_write(np2p_engine_t *engine, uint32_t stream_id, const uint8_t *data, size_t len) {
+    if (!engine || !engine->session || (!data && len != 0))
+        return -1;
+    return engine->session->stream_write(stream_id, p2p::Bytes(data, data + len)) ? 0 : -1;
+}
+
+int np2p_stream_close(np2p_engine_t *engine, uint32_t stream_id) {
+    if (!engine || !engine->session)
+        return -1;
+    return engine->session->stream_close(stream_id) ? 0 : -1;
+}
+
+int np2p_connected(np2p_engine_t *engine) {
+    return engine && engine->session && engine->session->connected() ? 1 : 0;
+}
+
+int np2p_identity_public_key(np2p_engine_t *engine, uint8_t out_public_key[32]) {
+    if (!engine || !engine->session || !out_public_key)
+        return 0;
+    const auto pub = engine->session->identity_public_key();
+    if (std::all_of(pub.begin(), pub.end(), [](std::uint8_t b) { return b == 0; }))
+        return 0;
+    std::copy(pub.begin(), pub.end(), out_public_key);
+    return 1;
+}
+
+} // extern "C"

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <ctime>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,6 +21,8 @@ public:
         std::string host = "127.0.0.1";
         std::uint16_t port = 39001;
         bool plain = false;
+        // Optional HTTP CONNECT proxy ("host:port") for corporate egress; TLS only.
+        std::string https_proxy;
         std::string ca_file;
         std::string server_name;
         int timeout_ms = 10000;
@@ -55,6 +58,13 @@ bool is_ready(const std::vector<std::uint8_t>& frame) noexcept;
 bool is_error(const std::vector<std::uint8_t>& frame) noexcept;
 std::string error_message(const std::vector<std::uint8_t>& frame);
 
+// Short-lived broker tokens: "<expiry_unix>.<hex HMAC-SHA256(secret, room|role|expiry)>".
+// The secret lives only on the operator/issuer side; the SDK receives a token.
+std::string make_signed_token(std::string_view secret, std::string_view room, std::string_view role,
+                              std::int64_t expires_unix);
+bool verify_signed_token(std::string_view secret, std::string_view token, std::string_view room,
+                         std::string_view role, std::int64_t now_unix);
+
 struct BrokerConfig {
     std::string bind = "127.0.0.1";
     std::uint16_t port = 39001;
@@ -62,8 +72,11 @@ struct BrokerConfig {
     std::string cert_file;
     std::string key_file;
     std::string token;
+    // When set, HELLO tokens must be short-lived HMAC tokens (above) instead
+    // of the shared static token. The secret is never logged.
+    std::string token_secret;
     int run_seconds = 60;
-    std::size_t max_clients = 16;
+    std::size_t max_clients = 1024;
 };
 
 // Runs a single-threaded, nonblocking TLS/socket pump until its hard deadline.

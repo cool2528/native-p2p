@@ -1,0 +1,332 @@
+#include "nativep2p/nativep2p.h"
+#include "p2p/session.hpp"
+#include "p2p/signaling.hpp"
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#else
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <unistd.h>
+#endif
+#include <atomic>
+#include <chrono>
+#include <cstring>
+#include <iostream>
+#include <mutex>
+#include <stdexcept>
+#include <thread>
+namespace {
+using namespace p2p;
+int checks = 0;
+void check(bool b, const char *m) {
+    ++checks;
+    if (!b)
+        throw std::runtime_error(m);
+}
+template <typename F> bool wait_until(F &&pred, int seconds) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(seconds);
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (pred())
+            return true;
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    return pred();
+}
+std::uint16_t free_tcp_port() {
+#ifdef _WIN32
+    WSADATA data{};
+    WSAStartup(MAKEWORD(2, 2), &data);
+#endif
+    const int fd = static_cast<int>(::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0)
+        throw std::runtime_error("free port bind failed");
+    socklen_t len = sizeof(addr);
+    ::getsockname(fd, reinterpret_cast<sockaddr *>(&addr), &len);
+    const std::uint16_t port = ntohs(addr.sin_port);
+#ifdef _WIN32
+    closesocket(fd);
+    WSACleanup();
+#else
+    ::close(fd);
+#endif
+    return port;
+}
+struct Recorder {
+    std::mutex mutex;
+    std::vector<p2p::Bytes> datagrams;
+    std::string stream_bytes;
+    bool stream_eof = false;
+    std::string sas;
+    std::string error;
+    std::string path;
+    std::size_t datagram_count() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return datagrams.size();
+    }
+};
+
+struct CCallbacks {
+    static void on_datagram(void *user, const std::uint8_t *data, std::size_t len) {
+        auto *rec = static_cast<Recorder *>(user);
+        std::lock_guard<std::mutex> lock(rec->mutex);
+        rec->datagrams.emplace_back(data, data + len);
+    }
+    static void on_error(void *user, const char *error) {
+        auto *rec = static_cast<Recorder *>(user);
+        std::lock_guard<std::mutex> lock(rec->mutex);
+        rec->error = error;
+    }
+};
+
+p2p::SessionConfig broker_config(const std::string &room, bool offer, std::uint16_t port) {
+    p2p::SessionConfig cfg;
+    cfg.sdk = sdk_preset(SdkPreset::FreeDirectNoRelay);
+    cfg.sdk.stun_pool.clear(); // loopback: host candidates only, no DNS/network needed
+    cfg.sdk.prediction_mode = PredictionMode::Off;
+    cfg.signal_host = "127.0.0.1";
+    cfg.signal_port = port;
+    cfg.signal_plain = true;
+    cfg.room = room;
+    cfg.offer = offer;
+    cfg.connect_timeout_seconds = 30;
+    for (std::size_t i = 0; i < cfg.psk.size(); ++i)
+        cfg.psk[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    return cfg;
+}
+} // namespace
+
+int run_session_tests() {
+    using namespace p2p;
+    // Broker thread (plain loopback) shared by the broker-based cases.
+    const std::uint16_t broker_port = free_tcp_port();
+    std::thread broker_thread([](std::uint16_t port) {
+        try {
+            BrokerConfig broker;
+            broker.bind = "127.0.0.1";
+            broker.port = port;
+            broker.plain = true;
+            broker.run_seconds = 240;
+            run_broker(broker);
+        } catch (const std::exception &e) {
+            std::cerr << "session test broker: " << e.what() << '\n';
+        }
+    }, broker_port);
+    broker_thread.detach();
+    std::this_thread::sleep_for(std::chrono::milliseconds(300));
+
+    // --- Case 1: PSK datagram echo over the broker rendezvous ---
+    {
+        Recorder offer_rec, answer_rec;
+        std::unique_ptr<Session> offer, answer;
+        SessionCallbacks offer_cb, answer_cb;
+        offer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.datagrams.push_back(data);
+        };
+        offer_cb.on_error = [&](const std::string &e) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.error = e;
+        };
+        offer_cb.on_path = [&](const std::string &p) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.path = p;
+        };
+        answer_cb.on_datagram = [&](const Bytes &data) {
+            {
+                std::lock_guard<std::mutex> lock(answer_rec.mutex);
+                answer_rec.datagrams.push_back(data);
+            }
+            if (answer) {
+                Bytes echo{'e', 'c', 'h', 'o', ':'};
+                echo.insert(echo.end(), data.begin(), data.end());
+                (void)answer->send_datagram(echo);
+            }
+        };
+        answer_cb.on_error = [&](const std::string &e) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.error = e;
+        };
+        offer = std::make_unique<Session>(broker_config("sess-psk-1", true, broker_port), offer_cb);
+        answer = std::make_unique<Session>(broker_config("sess-psk-1", false, broker_port), answer_cb);
+        offer->start();
+        answer->start();
+        check(wait_until([&] { return offer->connected() && answer->connected(); }, 15),
+              "PSK sessions did not connect");
+        check(offer->send_datagram(Bytes{'h', 'i'}), "send_datagram rejected");
+        check(wait_until([&] { return offer_rec.datagram_count() == 1; }, 10),
+              "datagram echo missing");
+        {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            check(offer_rec.datagrams.front() ==
+                      Bytes({'e', 'c', 'h', 'o', ':', 'h', 'i'}),
+                  "datagram echo payload wrong");
+            check(offer_rec.path == "direct", "PSK session path not direct");
+        }
+        offer->stop();
+        answer->stop();
+    }
+
+    // --- Case 2: X25519 identity, SAS confirm, reliable stream under loss ---
+    {
+        std::array<std::uint8_t, 32> seed_a{}, seed_b{};
+        for (std::size_t i = 0; i < 32; ++i) {
+            seed_a[i] = static_cast<std::uint8_t>(i + 11);
+            seed_b[i] = static_cast<std::uint8_t>(250 - i);
+        }
+        const auto id_a = identity_from_seed(seed_a);
+        const auto id_b = identity_from_seed(seed_b);
+        Recorder offer_rec, answer_rec;
+        SessionCallbacks offer_cb, answer_cb;
+        answer_cb.on_stream_data = [&](std::uint32_t, const Bytes &data) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.stream_bytes.append(reinterpret_cast<const char *>(data.data()), data.size());
+        };
+        answer_cb.on_stream_eof = [&](std::uint32_t) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.stream_eof = true;
+        };
+        answer_cb.on_error = [&](const std::string &e) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.error = e;
+        };
+        offer_cb.on_error = [&](const std::string &e) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.error = e;
+        };
+        auto xcfg = [&](bool is_offer, const std::array<std::uint8_t, 32> &peer_pub) {
+            auto cfg = broker_config("sess-x25519-1", is_offer, broker_port);
+            cfg.sdk.identity_mode = IdentityMode::X25519Identity;
+            cfg.sdk.transport_mode = TransportMode::ReliableStream;
+            cfg.identity_seed = is_offer ? seed_a : seed_b;
+            cfg.peer_identity_public = peer_pub;
+            cfg.test_drop_percent = 25;
+            cfg.test_drop_seed = is_offer ? 42 : 43;
+            return cfg;
+        };
+        auto offer_cfg = xcfg(true, id_b.public_key);
+        offer_cfg.pairing_confirm = [&](const std::string &sas) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.sas = sas;
+            return true;
+        };
+        auto answer_cfg = xcfg(false, id_a.public_key);
+        answer_cfg.pairing_confirm = [&](const std::string &sas) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.sas = sas;
+            return true;
+        };
+        Session offer{offer_cfg, std::move(offer_cb)};
+        Session answer{answer_cfg, std::move(answer_cb)};
+        check(offer.identity_public_key() == id_a.public_key, "offer identity pub mismatch");
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return offer.connected() && answer.connected(); }, 15),
+              "X25519 sessions did not connect");
+        {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            std::lock_guard<std::mutex> lock2(answer_rec.mutex);
+            check(!offer_rec.sas.empty() && offer_rec.sas == answer_rec.sas, "SAS mismatch");
+        }
+        Bytes payload(100000);
+        for (std::size_t i = 0; i < payload.size(); ++i)
+            payload[i] = static_cast<std::uint8_t>(i % 251);
+        check(offer.stream_write(7, payload), "stream_write rejected");
+        check(offer.stream_close(7), "stream_close rejected");
+        check(wait_until(
+                  [&] {
+                      std::lock_guard<std::mutex> lock(answer_rec.mutex);
+                      return answer_rec.stream_bytes.size() == payload.size() && answer_rec.stream_eof;
+                  },
+                  60),
+              "reliable stream under 25% loss did not complete");
+        {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            check(answer_rec.stream_bytes.size() == payload.size() &&
+                      std::memcmp(answer_rec.stream_bytes.data(), payload.data(), payload.size()) == 0,
+                  "reliable stream payload corrupted");
+            check(answer_rec.error.empty(), "answer session error during stream test");
+        }
+        offer.stop();
+        answer.stop();
+    }
+
+    // --- Case 3: LAN discovery rendezvous (directed loopback target) ---
+    {
+        Recorder offer_rec, answer_rec;
+        SessionCallbacks offer_cb, answer_cb;
+        offer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.datagrams.push_back(data);
+        };
+        answer_cb.on_error = [&](const std::string &e) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.error = e;
+        };
+        auto lan_cfg = [&](bool is_offer) {
+            auto cfg = broker_config("sess-lan-1", is_offer, broker_port);
+            cfg.sdk = sdk_preset(SdkPreset::LanOnly);
+            cfg.lan_discovery_target = "127.0.0.1";
+            cfg.connect_timeout_seconds = 20;
+            for (std::size_t i = 0; i < cfg.psk.size(); ++i)
+                cfg.psk[i] = static_cast<std::uint8_t>(i * 3 + 5);
+            return cfg;
+        };
+        Session offer{lan_cfg(true), offer_cb};
+        Session answer{lan_cfg(false), answer_cb};
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return offer.connected() && answer.connected(); }, 20),
+              "LAN sessions did not connect");
+        check(answer.send_datagram(Bytes{'l', 'a', 'n'}), "LAN send rejected");
+        check(wait_until([&] { return offer_rec.datagram_count() == 1; }, 10),
+              "LAN datagram missing");
+        offer.stop();
+        answer.stop();
+    }
+
+    // --- Case 4: pure C ABI (the interface mobile/desktop hosts embed) ---
+    {
+        Recorder offer_rec, answer_rec;
+        const auto base = broker_config("sess-cabi-1", true, broker_port);
+        const std::string psk_hex = hex(base.psk.data(), base.psk.size());
+        auto make_cfg = [&](bool is_offer, Recorder *rec) {
+            np2p_config_t ccfg{};
+            ccfg.preset = "free-direct-norelay";
+            ccfg.signal_host = "127.0.0.1";
+            ccfg.signal_port = broker_port;
+            ccfg.signal_plain = 1;
+            ccfg.room = "sess-cabi-1";
+            ccfg.offer = is_offer ? 1 : 0;
+            ccfg.psk_hex = psk_hex.c_str();
+            ccfg.connect_timeout_seconds = 30;
+            ccfg.on_datagram = &CCallbacks::on_datagram;
+            ccfg.on_error = &CCallbacks::on_error;
+            ccfg.user = rec;
+            return ccfg;
+        };
+        const auto ocfg = make_cfg(true, &offer_rec);
+        const auto acfg = make_cfg(false, &answer_rec);
+        np2p_engine_t *eoffer = np2p_engine_create(&ocfg);
+        np2p_engine_t *eanswer = np2p_engine_create(&acfg);
+        check(eoffer && eanswer, "C ABI create failed");
+        check(np2p_engine_start(eoffer) == 0 && np2p_engine_start(eanswer) == 0, "C ABI start failed");
+        check(wait_until([&] { return np2p_connected(eoffer) && np2p_connected(eanswer); }, 15),
+              "C ABI sessions did not connect");
+        const std::uint8_t payload[4] = {'c', 'a', 'b', 'i'};
+        check(np2p_send_datagram(eoffer, payload, sizeof(payload)) == 0, "C ABI send failed");
+        check(wait_until([&] { return answer_rec.datagram_count() == 1; }, 10),
+              "C ABI datagram missing");
+        check(std::string_view(np2p_version()).size() > 0, "C ABI version empty");
+        np2p_engine_destroy(eoffer);
+        np2p_engine_destroy(eanswer);
+    }
+
+    std::cout << "{\"suite\":\"session_engine\",\"status\":\"PASS\",\"checks\":" << checks << "}"
+              << std::endl;
+    return 0;
+}

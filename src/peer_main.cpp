@@ -1,6 +1,7 @@
 #include "p2p/crypto.hpp"
 #include "p2p/manual_pair.hpp"
 #include "p2p/punch.hpp"
+#include "p2p/sdk_config.hpp"
 #include "p2p/signaling.hpp"
 #include "p2p/stun_probe.hpp"
 #include "p2p/util.hpp"
@@ -130,6 +131,8 @@ void help() {
            "  --mode full|lite        full adds bounded predicted candidates from same-socket samples\n"
            "  --linear-budget 1..50 --random-budget 1..100\n"
            "  --relay-only            enforce relayed local ICE pairs; disables predictions\n"
+           "  --preset NAME           sdk preset: free-direct|free-direct-norelay|manual-noserver|"
+           "lan-only|privacy-own|relay-required|aggressive-punch|public-beta\n"
            "  --timeout SECONDS --rounds N --result FILE\n"
            "  --gen-key               print a new random 256-bit room key\n"
            "  --stun-test             standalone STUN test; no role, room, key or signaling required\n"
@@ -164,6 +167,7 @@ int run(const Args &args) {
                    "--linear-budget",
                    "--random-budget",
                    "--relay-only",
+                   "--preset",
                    "--timeout",
                    "--rounds",
                    "--result",
@@ -185,6 +189,8 @@ int run(const Args &args) {
     if (args.has("--stun-test"))
         return run_stun_probe(args);
     if (args.has("--manual")) {
+        if (args.has("--preset") && args.get("--preset") != "manual-noserver")
+            throw std::invalid_argument("Only --preset manual-noserver is compatible with --manual");
         event("runtime_version",
               "\"application\":\"NativeP2P\",\"version\":" + json_string(NATIVEP2P_APP_VERSION) +
                   ",\"manual_auto\":true,\"ice_diagnostics\":true");
@@ -203,15 +209,22 @@ int run(const Args &args) {
     std::string room = args.get("--room");
     if (room.empty())
         throw std::invalid_argument("--room is required");
-    std::string mode = args.get("--mode", "full");
+    const bool preset_given = args.has("--preset");
+    SdkConfig sdk;
+    if (preset_given)
+        sdk = sdk_preset(sdk_preset_from_string(args.get("--preset")));
+    std::string mode = args.has("--mode")
+                           ? args.get("--mode")
+                           : (preset_given && sdk.prediction_mode == PredictionMode::Off) ? "lite"
+                                                                                            : "full";
     if (mode != "full" && mode != "lite")
         throw std::invalid_argument("--mode must be full or lite");
     bool full = mode == "full", relay_only = args.has("--relay-only");
     PredictionConfig prediction_config;
-    prediction_config.linear_budget =
-        static_cast<std::size_t>(integer(args.get("--linear-budget", "50"), 1, 50));
-    prediction_config.random_budget =
-        static_cast<std::size_t>(integer(args.get("--random-budget", "100"), 1, 100));
+    prediction_config.linear_budget = static_cast<std::size_t>(
+        integer(args.get("--linear-budget", std::to_string(sdk.linear_budget)), 1, 50));
+    prediction_config.random_budget = static_cast<std::size_t>(
+        integer(args.get("--random-budget", std::to_string(sdk.random_budget)), 1, 100));
     auto signal = endpoint(args.get("--signal", "127.0.0.1:39001"));
     int seconds = integer(args.get("--timeout", "40"), 3, 300),
         rounds = integer(args.get("--rounds", "5"), 1, 1000);
@@ -225,6 +238,13 @@ int run(const Args &args) {
         if (!unique.insert(format_endpoint(ep.host, ep.port)).second)
             throw std::invalid_argument("Duplicate STUN destination");
         stuns.push_back(std::move(ep));
+    }
+    if (preset_given && !stun_args.empty())
+        sdk.stun_pool = stuns; // explicit --stun replaces the preset pool
+    else if (preset_given && !sdk.stun_pool.empty()) {
+        // Sampling probes need numeric destinations; lite ICE accepts a hostname.
+        stuns = full ? resolve_stun_pool(sdk.stun_pool, 8)
+                     : std::vector<Endpoint>{sdk.stun_pool.front()};
     }
     std::string bind = args.get("--bind");
     std::string turn_host, turn_user, turn_password;
@@ -241,6 +261,37 @@ int run(const Args &args) {
     }
     if (relay_only && turn_host.empty())
         throw std::invalid_argument("--relay-only requires --turn");
+    if (preset_given) {
+        if (sdk.signaling_mode == SignalingMode::ManualCode)
+            throw std::invalid_argument("--preset manual-noserver requires --manual");
+        if (sdk.signaling_mode == SignalingMode::LanDiscovery)
+            throw std::invalid_argument("--preset lan-only requires the SDK Session API (p2p_sdk_demo)");
+        if (sdk.identity_mode == IdentityMode::X25519Identity)
+            throw std::invalid_argument("--preset public-beta requires the SDK Session API (p2p_peer speaks PSK v1)");
+        if (sdk.upnp_pcp)
+            throw std::invalid_argument("UPnP/PCP mapping requires the SDK Session API (p2p_sdk_demo)");
+        if (!turn_host.empty()) {
+            // CLI shim: env-backed TURN credentials stand in for the SDK
+            // credential provider a host app would inject.
+            sdk.turn_credential_provider = [host = turn_host, port = turn.port, user = turn_user,
+                                            pass = turn_password] {
+                return TurnCredentials{host, port, user, pass};
+            };
+            if (sdk.relay_mode == RelayMode::SelfHostedTurn) {
+                sdk.self_hosted_turn_host = turn_host;
+                sdk.self_hosted_turn_port = turn.port;
+            }
+        }
+        if (relay_only)
+            sdk.relay_mode = RelayMode::RelayRequired;
+        if (!full)
+            sdk.prediction_mode = PredictionMode::Off;
+        validate_sdk_config(sdk);
+        ensure_sdk_engine_supported(sdk);
+        event("sdk_preset", "\"preset\":" + json_string(to_string(sdk_preset_from_string(args.get("--preset")))) +
+                                ",\"relay_mode\":" + json_string(to_string(sdk.relay_mode)) +
+                                ",\"prediction\":" + json_string(to_string(sdk.prediction_mode)));
+    }
     auto psk = key_from_hex(env(args.get("--key-env", "P2P_ROOM_KEY")));
     auto local_nonce = random_key();
     SignalChannel::Config sc;

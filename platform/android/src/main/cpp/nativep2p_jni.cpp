@@ -1,0 +1,318 @@
+#include <jni.h>
+
+#include "nativep2p/nativep2p.h"
+#include <cstdint>
+#include <cstring>
+#include <string>
+
+namespace {
+
+struct ListenerCtx {
+    JavaVM *vm = nullptr;
+    jobject listener = nullptr; // global ref
+    // Cached method IDs (initialized on the first callback; session callbacks
+    // are serialized on the engine worker thread).
+    jmethodID on_state = nullptr;
+    jmethodID on_datagram = nullptr;
+    jmethodID on_stream_data = nullptr;
+    jmethodID on_stream_eof = nullptr;
+    jmethodID on_path = nullptr;
+    jmethodID on_error = nullptr;
+    jmethodID confirm_pairing = nullptr;
+    bool initialized = false;
+};
+
+struct Holder {
+    np2p_engine_t *engine = nullptr;
+    ListenerCtx *ctx = nullptr;
+};
+
+struct EnvGuard {
+    JNIEnv *env = nullptr;
+    JavaVM *vm = nullptr;
+    bool attached = false;
+    explicit EnvGuard(JavaVM *java_vm) : vm(java_vm) {
+        if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
+#if defined(__ANDROID__)
+            // Android's jni.h takes JNIEnv**; desktop JDKs take void**.
+            if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK)
+                attached = true;
+#else
+            void *void_env = nullptr;
+            if (vm->AttachCurrentThread(&void_env, nullptr) == JNI_OK) {
+                env = reinterpret_cast<JNIEnv *>(void_env);
+                attached = true;
+            }
+#endif
+        }
+    }
+    ~EnvGuard() {
+        if (attached && vm)
+            vm->DetachCurrentThread();
+    }
+};
+
+bool ensure_methods(JNIEnv *env, ListenerCtx *ctx) {
+    if (!ctx->initialized) {
+        jclass cls = env->GetObjectClass(ctx->listener);
+        if (!cls)
+            return false;
+        ctx->on_state = env->GetMethodID(cls, "onState", "(Ljava/lang/String;)V");
+        ctx->on_datagram = env->GetMethodID(cls, "onDatagram", "([B)V");
+        ctx->on_stream_data = env->GetMethodID(cls, "onStreamData", "(I[B)V");
+        ctx->on_stream_eof = env->GetMethodID(cls, "onStreamEof", "(I)V");
+        ctx->on_path = env->GetMethodID(cls, "onPath", "(Ljava/lang/String;)V");
+        ctx->on_error = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
+        ctx->confirm_pairing = env->GetMethodID(cls, "confirmPairing", "(Ljava/lang/String;)Z");
+        ctx->initialized = ctx->on_state && ctx->on_datagram && ctx->on_stream_data && ctx->on_stream_eof &&
+                           ctx->on_path && ctx->on_error && ctx->confirm_pairing;
+        env->DeleteLocalRef(cls);
+        if (!ctx->initialized && env->ExceptionCheck())
+            env->ExceptionClear();
+    }
+    return ctx->initialized;
+}
+
+jbyteArray to_byte_array(JNIEnv *env, const std::uint8_t *data, std::size_t len) {
+    jbyteArray out = env->NewByteArray(static_cast<jsize>(len));
+    if (out && len > 0)
+        env->SetByteArrayRegion(out, 0, static_cast<jsize>(len), reinterpret_cast<const jbyte *>(data));
+    return out;
+}
+
+void jni_on_state(void *user, const char *state) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return;
+    jstring text = guard.env->NewStringUTF(state);
+    guard.env->CallVoidMethod(ctx->listener, ctx->on_state, text);
+    guard.env->DeleteLocalRef(text);
+    if (guard.env->ExceptionCheck())
+        guard.env->ExceptionClear();
+}
+
+void jni_on_datagram(void *user, const std::uint8_t *data, std::size_t len) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return;
+    jbyteArray bytes = to_byte_array(guard.env, data, len);
+    guard.env->CallVoidMethod(ctx->listener, ctx->on_datagram, bytes);
+    guard.env->DeleteLocalRef(bytes);
+    if (guard.env->ExceptionCheck())
+        guard.env->ExceptionClear();
+}
+
+void jni_on_stream_data(void *user, std::uint32_t stream_id, const std::uint8_t *data, std::size_t len) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return;
+    jbyteArray bytes = to_byte_array(guard.env, data, len);
+    guard.env->CallVoidMethod(ctx->listener, ctx->on_stream_data, static_cast<jint>(stream_id), bytes);
+    guard.env->DeleteLocalRef(bytes);
+    if (guard.env->ExceptionCheck())
+        guard.env->ExceptionClear();
+}
+
+void jni_on_stream_eof(void *user, std::uint32_t stream_id) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return;
+    guard.env->CallVoidMethod(ctx->listener, ctx->on_stream_eof, static_cast<jint>(stream_id));
+    if (guard.env->ExceptionCheck())
+        guard.env->ExceptionClear();
+}
+
+void jni_on_path(void *user, const char *path) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return;
+    jstring text = guard.env->NewStringUTF(path);
+    guard.env->CallVoidMethod(ctx->listener, ctx->on_path, text);
+    guard.env->DeleteLocalRef(text);
+    if (guard.env->ExceptionCheck())
+        guard.env->ExceptionClear();
+}
+
+void jni_on_error(void *user, const char *error) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return;
+    jstring text = guard.env->NewStringUTF(error);
+    guard.env->CallVoidMethod(ctx->listener, ctx->on_error, text);
+    guard.env->DeleteLocalRef(text);
+    if (guard.env->ExceptionCheck())
+        guard.env->ExceptionClear();
+}
+
+int jni_confirm_pairing(void *user, const char *sas) {
+    auto *ctx = static_cast<ListenerCtx *>(user);
+    EnvGuard guard(ctx->vm);
+    if (!guard.env || !ensure_methods(guard.env, ctx))
+        return 0; // fail closed if the listener is unavailable
+    jstring text = guard.env->NewStringUTF(sas);
+    const jboolean accepted = guard.env->CallBooleanMethod(ctx->listener, ctx->confirm_pairing, text);
+    guard.env->DeleteLocalRef(text);
+    if (guard.env->ExceptionCheck()) {
+        guard.env->ExceptionClear();
+        return 0;
+    }
+    return accepted ? 1 : 0;
+}
+
+struct UtfString {
+    JNIEnv *env;
+    jstring value;
+    const char *text = nullptr;
+    UtfString(JNIEnv *e, jstring v) : env(e), value(v) {
+        if (value)
+            text = env->GetStringUTFChars(value, nullptr);
+    }
+    ~UtfString() {
+        if (text)
+            env->ReleaseStringUTFChars(value, text);
+    }
+    UtfString(const UtfString &) = delete;
+    UtfString &operator=(const UtfString &) = delete;
+};
+
+Holder *as_holder(jlong handle) { return reinterpret_cast<Holder *>(handle); }
+
+} // namespace
+
+extern "C" {
+
+JNIEXPORT jlong JNICALL Java_com_nativep2p_NativeP2P_nativeCreate(
+    JNIEnv *env, jclass, jstring preset, jstring signal_host, jint signal_port, jboolean plain,
+    jstring room, jboolean offer, jstring psk_hex, jstring identity_seed_hex,
+    jstring peer_identity_hex, jstring signal_token, jstring turn_host, jint turn_port,
+    jstring turn_username, jstring turn_password, jstring lan_target, jint timeout_seconds,
+    jobject listener) {
+    UtfString preset_s(env, preset), host_s(env, signal_host), room_s(env, room);
+    UtfString psk_s(env, psk_hex), seed_s(env, identity_seed_hex), peer_s(env, peer_identity_hex);
+    UtfString token_s(env, signal_token), turn_s(env, turn_host), tuser_s(env, turn_username);
+    UtfString tpass_s(env, turn_password), lan_s(env, lan_target);
+    auto *ctx = new ListenerCtx();
+    JavaVM *vm = nullptr;
+    env->GetJavaVM(&vm);
+    ctx->vm = vm;
+    ctx->listener = listener ? env->NewGlobalRef(listener) : nullptr;
+    if (!ctx->listener) {
+        delete ctx;
+        return 0;
+    }
+    np2p_config_t cfg{};
+    cfg.preset = preset_s.text;
+    cfg.signal_host = host_s.text;
+    cfg.signal_port = static_cast<std::uint16_t>(signal_port);
+    cfg.signal_plain = plain ? 1 : 0;
+    cfg.room = room_s.text;
+    cfg.offer = offer ? 1 : 0;
+    cfg.psk_hex = psk_s.text;
+    cfg.identity_seed_hex = seed_s.text;
+    cfg.peer_identity_public_hex = peer_s.text;
+    cfg.signal_token = token_s.text;
+    cfg.turn_host = turn_s.text;
+    cfg.turn_port = static_cast<std::uint16_t>(turn_port);
+    cfg.turn_username = tuser_s.text;
+    cfg.turn_password = tpass_s.text;
+    cfg.lan_discovery_target = lan_s.text;
+    cfg.connect_timeout_seconds = timeout_seconds;
+    cfg.on_state = &jni_on_state;
+    cfg.on_datagram = &jni_on_datagram;
+    cfg.on_stream_data = &jni_on_stream_data;
+    cfg.on_stream_eof = &jni_on_stream_eof;
+    cfg.on_path = &jni_on_path;
+    cfg.on_error = &jni_on_error;
+    cfg.confirm_pairing = &jni_confirm_pairing;
+    cfg.user = ctx;
+    auto *holder = new Holder();
+    holder->ctx = ctx;
+    holder->engine = np2p_engine_create(&cfg);
+    if (!holder->engine) {
+        env->DeleteGlobalRef(ctx->listener);
+        delete ctx;
+        delete holder;
+        return 0;
+    }
+    return reinterpret_cast<jlong>(holder);
+}
+
+JNIEXPORT jint JNICALL Java_com_nativep2p_NativeP2P_nativeStart(JNIEnv *, jclass, jlong handle) {
+    Holder *holder = as_holder(handle);
+    return holder && holder->engine ? np2p_engine_start(holder->engine) : -1;
+}
+
+JNIEXPORT void JNICALL Java_com_nativep2p_NativeP2P_nativeDestroy(JNIEnv *env, jclass, jlong handle) {
+    Holder *holder = as_holder(handle);
+    if (!holder)
+        return;
+    if (holder->engine)
+        np2p_engine_destroy(holder->engine);
+    if (holder->ctx) {
+        if (holder->ctx->listener)
+            env->DeleteGlobalRef(holder->ctx->listener);
+        delete holder->ctx;
+    }
+    delete holder;
+}
+
+JNIEXPORT jint JNICALL Java_com_nativep2p_NativeP2P_nativeSendDatagram(JNIEnv *env, jclass, jlong handle,
+                                                                       jbyteArray data) {
+    Holder *holder = as_holder(handle);
+    if (!holder || !holder->engine || !data)
+        return -1;
+    const jsize len = env->GetArrayLength(data);
+    // Engine callbacks must not race with a released buffer: copy via region read on a temp copy.
+    std::string copy(static_cast<std::size_t>(len), '\0');
+    if (len > 0)
+        env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte *>(copy.data()));
+    return np2p_send_datagram(holder->engine, reinterpret_cast<const std::uint8_t *>(copy.data()),
+                              copy.size());
+}
+
+JNIEXPORT jint JNICALL Java_com_nativep2p_NativeP2P_nativeStreamWrite(JNIEnv *env, jclass, jlong handle,
+                                                                      jint stream_id, jbyteArray data) {
+    Holder *holder = as_holder(handle);
+    if (!holder || !holder->engine || !data)
+        return -1;
+    const jsize len = env->GetArrayLength(data);
+    std::string copy(static_cast<std::size_t>(len), '\0');
+    if (len > 0)
+        env->GetByteArrayRegion(data, 0, len, reinterpret_cast<jbyte *>(copy.data()));
+    return np2p_stream_write(holder->engine, static_cast<std::uint32_t>(stream_id),
+                             reinterpret_cast<const std::uint8_t *>(copy.data()), copy.size());
+}
+
+JNIEXPORT jint JNICALL Java_com_nativep2p_NativeP2P_nativeStreamClose(JNIEnv *, jclass, jlong handle,
+                                                                      jint stream_id) {
+    Holder *holder = as_holder(handle);
+    return holder && holder->engine
+               ? np2p_stream_close(holder->engine, static_cast<std::uint32_t>(stream_id))
+               : -1;
+}
+
+JNIEXPORT jboolean JNICALL Java_com_nativep2p_NativeP2P_nativeIsConnected(JNIEnv *, jclass, jlong handle) {
+    Holder *holder = as_holder(handle);
+    return holder && holder->engine && np2p_connected(holder->engine) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_com_nativep2p_NativeP2P_nativeIdentityPublicKey(JNIEnv *env, jclass,
+                                                                                  jlong handle) {
+    Holder *holder = as_holder(handle);
+    std::uint8_t out[32]{};
+    if (!holder || !holder->engine || np2p_identity_public_key(holder->engine, out) != 1)
+        return nullptr;
+    return to_byte_array(env, out, sizeof(out));
+}
+
+JNIEXPORT jstring JNICALL Java_com_nativep2p_NativeP2P_nativeLastError(JNIEnv *env, jclass) {
+    return env->NewStringUTF(np2p_last_error());
+}
+
+} // extern "C"

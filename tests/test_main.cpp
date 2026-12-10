@@ -7,6 +7,10 @@ int run_ice_tests();
 int run_manual_code_tests();
 int run_manual_input_tests();
 int run_ice_diagnostics_tests();
+int run_sdk_config_tests();
+int run_identity_tests();
+int run_netmap_tests();
+int run_session_tests();
 int main() {
     try {
         int failures = 0;
@@ -17,6 +21,10 @@ int main() {
         failures += run_manual_code_tests();
         failures += run_manual_input_tests();
         failures += run_ice_diagnostics_tests();
+        failures += run_sdk_config_tests();
+        failures += run_identity_tests();
+        failures += run_netmap_tests();
+        failures += run_session_tests();
         std::cout << "{\"suite\":\"all\",\"status\":\"" << (failures ? "FAIL" : "PASS")
                   << "\",\"failures\":" << failures << "}" << std::endl;
         return failures ? 1 : 0;

@@ -120,7 +120,7 @@ int run_signaling_tests() {
         invalid([&] { (void)p2p::run_broker(config); });
         config.plain = false; config.token.clear();
         invalid([&] { (void)p2p::run_broker(config); });
-        config.bind = "127.0.0.1"; config.plain = true; config.max_clients = 49;
+        config.bind = "127.0.0.1"; config.plain = true; config.max_clients = 100001;
         invalid([&] { (void)p2p::run_broker(config); });
         config.max_clients = 0;
         invalid([&] { (void)p2p::run_broker(config); });
@@ -133,6 +133,21 @@ int run_signaling_tests() {
     });
     test("frame maximum constant", [] {
         check(p2p::signal_max_frame_size == 65536, "frame maximum must be exactly 64 KiB");
+    });
+    test("signed tokens", [] {
+        const auto token = p2p::make_signed_token("issuer-secret", "room-1", "offer", 2000000000);
+        check(p2p::verify_signed_token("issuer-secret", token, "room-1", "offer", 1999999999),
+              "signed token rejected");
+        check(!p2p::verify_signed_token("issuer-secret", token, "room-1", "offer", 2000000001),
+              "expired signed token accepted");
+        check(!p2p::verify_signed_token("issuer-secret", token, "room-1", "answer", 1999999999),
+              "wrong-role signed token accepted");
+        check(!p2p::verify_signed_token("other-secret", token, "room-1", "offer", 1999999999),
+              "wrong-secret signed token accepted");
+        auto tampered = token;
+        tampered.back() = tampered.back() == '0' ? '1' : '0';
+        check(!p2p::verify_signed_token("issuer-secret", tampered, "room-1", "offer", 1999999999),
+              "tampered signed token accepted");
     });
     return failed;
 }

@@ -10,11 +10,12 @@ NativeP2P 将房间协调、端点认证、ICE、映射预测和消息交换分�
 | 房间信令 | [signaling.hpp](../include/p2p/signaling.hpp)、[signaling.cpp](../src/signaling.cpp) | TLS 连接、长度帧、双人房间和资源限额 |
 | 穿透策略 | [punch.hpp](../include/p2p/punch.hpp)、[punch.cpp](../src/punch.cpp) | 映射分类、端口预测、epoch 和候选语法 |
 | 消息保护 | [crypto.hpp](../include/p2p/crypto.hpp)、[crypto.cpp](../src/crypto.cpp) | 房间认证、密钥派生、AEAD 与重放检查 |
+| SDK 配置 | [sdk_config.hpp](../include/p2p/sdk_config.hpp)、[sdk_config.cpp](../src/sdk_config.cpp) | 穿透漏斗、命名预置、STUN 池解析与凭据/能力校验（见 [公众 SDK 设计](public-sdk-design.md)） |
 | 二进制读写 | [wire.hpp](../include/p2p/wire.hpp) | 有界整数和文本编码、截断与尾随字节检查 |
 | ICE 扩展 | [juice_ext.h](../third_party/libjuice/include/juice/juice_ext.h)、[juice_ext.c](../src/juice_ext.c) | 同 socket 观察、初始化 relay-only 策略 |
 | 服务入口 | [signal_main.cpp](../src/signal_main.cpp)、[ice_server_main.cpp](../src/ice_server_main.cpp) | 信令与 STUN/TURN 命令行程序 |
 
-CMake 项目为 `native_p2p 0.1.0`。应用静态模块为 `p2p_strategy`、`p2p_crypto`、`p2p_signaling`，ICE 链接目标为 `LibJuice::LibJuice`。命令行目标名保持 `p2p_peer`、`p2p_signal`、`p2p_ice_server`、`p2p_tests`、`p2p_prediction_fixture`。
+CMake 项目为 `native_p2p 0.2.0`。应用静态模块为 `p2p_strategy`、`p2p_crypto`、`p2p_signaling`、`p2p_sdk`、`p2p_manual`，ICE 链接目标为 `LibJuice::LibJuice`。命令行目标名保持 `p2p_peer`、`p2p_signal`、`p2p_ice_server`、`p2p_tests`、`p2p_prediction_fixture`。
 
 ## 会话流程
 

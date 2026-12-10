@@ -118,6 +118,20 @@ Mac（导入 OFFER，生成 ANSWER）：
 
 先执行 `p2p_peer --version` 确认是 `NativeP2P 0.2.0 (manual-auto, ice-diagnostics, stun-test)`。复制 Windows 输出的完整 OFFER 块给 Mac；Mac 粘贴后把完整 ANSWER 块复制回 Windows。新版 Mac 自动等待并检查，不用输入 `go`。程序始终复用创建配对码时的同一个 ICE socket；复制阶段默认等待 600 秒，STUN 保活继续运行。默认绑定 IPv4；每 5 秒输出无密码的 `ice_diagnostics` 计数，最终结果同时保留该快照。配对码携带本次临时凭据，仅私下发给对方。完整步骤、TURN 选项和结果判读见[手动配对说明](docs/manual-pairing.md)。
 
+## SDK 与程序化接入
+
+面向宿主应用的分发形态在 [公众 SDK 设计](docs/public-sdk-design.md)：`SdkConfig`
+或命名预置（`--preset free-direct|free-direct-norelay|manual-noserver|lan-only|privacy-own|relay-required|aggressive-punch|public-beta`）
+切换打洞漏斗（LAN 发现、IPv6、NAT-PMP/UPnP、免费 STUN 池、同 socket 预测、ICE-TCP 预留、TURN/信令中继兜底）
+与传输模式（Datagram/可靠 Stream）。嵌入接口为 C++ `p2p::Session`
+（`include/p2p/session.hpp`）与等价 C ABI（`include/nativep2p/nativep2p.h`，
+桌面/移动共用），Android(JNI/Java)、iOS(Swift) 绑定源码见 `platform/`；
+演示程序 `p2p_sdk_demo` 可独立跑通配对与回声。身份支持 PSK（v1）与
+X25519+Ed25519+SAS（v2，`public-beta` 预置）；托管 TURN 走短时凭据拉取
+（`fetch_turn_credentials` + `scripts/turn_credential_issuer.py`，coturn/Cloudflare 两分支），
+长期密钥不内置。免费方案测试矩阵：`scripts/test_free_schemes.py`（离线默认，`--external` 加测公共 STUN）
+与 `scripts/test_managed_turn.py`。
+
 ## 本机双端示例
 
 三个终端进入 `build/bin/`。终端 1 启动本机信令：

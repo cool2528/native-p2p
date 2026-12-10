@@ -32,10 +32,12 @@ void usage() {
         "Usage: p2p_signal [--bind ADDRESS] [--port 1..65535]\n"
         "                  [--cert CHAIN.pem --key KEY.pem | --plain]\n"
         "                  [--seconds 1..86400] [--token-env VARIABLE]\n"
+        "                  [--token-secret-env VARIABLE] [--max-clients 1..100000]\n"
         "Defaults: --bind 127.0.0.1 --port 39001 --seconds 60\n"
         "          --token-env P2P_SIGNAL_TOKEN, TLS enabled\n"
         "--plain permits only 127.0.0.1, ::1 or localhost.\n"
-        "A remote bind requires TLS and a nonempty token environment variable.\n"
+        "A remote bind requires TLS and a nonempty token environment variable (or\n"
+        "--token-secret-env for short-lived HMAC tokens).\n"
         "Token values are read from the environment and never printed.\n";
 }
 } // namespace
@@ -44,6 +46,7 @@ int main(int argc, char** argv) {
     try {
         p2p::BrokerConfig config;
         std::string token_env = "P2P_SIGNAL_TOKEN";
+        std::string token_secret_env;
         bool saw_plain = false;
         for (int index = 1; index < argc; ++index) {
             const std::string_view option(argv[index]);
@@ -54,7 +57,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             if (option != "--bind" && option != "--port" && option != "--cert" &&
-                option != "--key" && option != "--seconds" && option != "--token-env")
+                option != "--key" && option != "--seconds" && option != "--token-env" &&
+                option != "--token-secret-env" && option != "--max-clients")
                 throw std::invalid_argument("Unknown broker option (use --help)");
             if (++index == argc) throw std::invalid_argument("Missing broker option value");
             const std::string_view value(argv[index]);
@@ -68,6 +72,11 @@ int main(int argc, char** argv) {
                 if (!valid_env_name(value)) throw std::invalid_argument("Invalid token environment variable name");
                 token_env = value;
             }
+            else if (option == "--token-secret-env") {
+                if (!valid_env_name(value)) throw std::invalid_argument("Invalid token secret environment variable name");
+                token_secret_env = value;
+            }
+            else if (option == "--max-clients") config.max_clients = static_cast<std::size_t>(integer(value, 1, 100000));
         }
         if (config.plain && (!config.cert_file.empty() || !config.key_file.empty()))
             throw std::invalid_argument("Use certificate/key options only with TLS");
@@ -76,10 +85,14 @@ int main(int argc, char** argv) {
 #pragma warning(disable: 4996)
 #endif
         const char* token = std::getenv(token_env.c_str());
+        const char* token_secret = token_secret_env.empty() ? nullptr : std::getenv(token_secret_env.c_str());
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
         if (token) config.token = token;
+        if (!token_secret_env.empty() && !token_secret)
+            throw std::invalid_argument("Token secret environment variable is not set");
+        if (token_secret) config.token_secret = token_secret;
         return p2p::run_broker(config);
     } catch (const std::exception& error) {
         std::cerr << "Signaling broker: " << error.what() << '\n';

@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include <cerrno>
 #include <fcntl.h>
+#include <poll.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <sys/types.h>
@@ -25,13 +26,18 @@
 #include <openssl/bio.h>
 #include <openssl/crypto.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
+
+#include "p2p/util.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <climits>
+#include <ctime>
 #include <cstring>
 #include <deque>
 #include <iostream>
@@ -55,9 +61,10 @@ constexpr std::size_t kFrameQueueLimit = 128; // strict less-than limits
 constexpr std::size_t kByteQueueLimit = 256U * 1024U;
 constexpr std::size_t kGlobalFrameLimit = 512;
 constexpr std::size_t kGlobalByteLimit = 1024U * 1024U;
-constexpr std::size_t kRoomLimit = 16;
-constexpr std::size_t kClientLimit = 48; // also fits Winsock's default fd_set
-constexpr int kBacklog = 32;
+constexpr std::size_t kRoomLimit = 4096;
+constexpr std::size_t kClientLimit = 100000; // poll-based pump; bounded by BrokerConfig
+constexpr std::size_t kHelloFailureLimit = 20;
+constexpr int kBacklog = 256;
 constexpr std::array<std::uint8_t, 5> kMagic{{0x50, 0x32, 0x50, 0x53, 0x01}};
 
 #ifdef _WIN32
@@ -437,7 +444,7 @@ struct Framer {
     }
 };
 
-Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline) {
+Socket connect_tcp(const std::string& host, std::uint16_t port, Time deadline) {
     addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
@@ -464,6 +471,52 @@ Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline
             return socket.release();
     }
     throw std::runtime_error("Signaling connect failed or timed out");
+}
+
+Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline,
+                      const std::string& https_proxy) {
+    if (https_proxy.empty())
+        return connect_tcp(host, port, deadline);
+    const Endpoint proxy = endpoint(https_proxy); // throws on malformed proxy
+    OwnedSocket tunnel(connect_tcp(proxy.host, proxy.port, deadline));
+    const std::string authority =
+        (host.find(':') == std::string::npos ? host : "[" + host + "]") + ":" + std::to_string(port);
+    const std::string request = "CONNECT " + authority +
+                                " HTTP/1.1\r\nHost: " + authority +
+                                "\r\nProxy-Connection: keep-alive\r\n\r\n";
+    std::size_t sent = 0;
+    while (sent < request.size()) {
+        const int rc = raw_write(tunnel.fd, request.data() + sent,
+                                 static_cast<int>(request.size() - sent));
+        if (rc > 0) {
+            sent += static_cast<std::size_t>(rc);
+            continue;
+        }
+        const int error = socket_error();
+        if ((would_block(error) || interrupted(error)) && wait_socket(tunnel.fd, true, deadline))
+            continue;
+        throw std::runtime_error("Proxy CONNECT write failed");
+    }
+    std::string response;
+    char buffer[1024];
+    while (response.find("\r\n\r\n") == std::string::npos) {
+        if (response.size() > 16384 || Clock::now() >= deadline)
+            throw std::runtime_error("Proxy CONNECT timed out");
+        if (!wait_socket(tunnel.fd, false, deadline))
+            throw std::runtime_error("Proxy CONNECT timed out");
+        const int rc = raw_read(tunnel.fd, buffer, sizeof(buffer));
+        if (rc > 0) {
+            response.append(buffer, buffer + rc);
+            continue;
+        }
+        const int error = socket_error();
+        if (would_block(error) || interrupted(error))
+            continue;
+        throw std::runtime_error("Proxy CONNECT read failed");
+    }
+    if (response.find(" 200") == std::string::npos)
+        throw std::runtime_error("Proxy CONNECT refused");
+    return tunnel.release();
 }
 
 Socket listen_socket(const BrokerConfig& config) {
@@ -510,6 +563,7 @@ Socket listen_socket(const BrokerConfig& config) {
 struct Outbound { Bytes wire; std::size_t offset = 0; Time queued; };
 struct Client {
     std::uint64_t id = 0;
+    std::string remote_ip;
     Transport transport;
     Framer framer;
     Time accepted;
@@ -536,12 +590,13 @@ public:
         : config_(config), context_(nullptr, SSL_CTX_free) {
         if (config.port == 0 || config.run_seconds <= 0 || config.run_seconds > 86400 ||
             config.max_clients == 0 || config.max_clients > kClientLimit || config.token.size() > 1024 ||
+            config.token_secret.size() > 1024 || has_nul(config.token_secret) ||
             has_nul(config.bind) || has_nul(config.cert_file) || has_nul(config.key_file))
             throw std::invalid_argument("Invalid broker configuration");
         if (config.plain && !loopback_name(config.bind))
             throw std::invalid_argument("Plain signaling requires 127.0.0.1, ::1 or localhost");
-        if (!loopback_name(config.bind) && config.token.empty())
-            throw std::invalid_argument("Remote broker bind requires a shared token");
+        if (!loopback_name(config.bind) && config.token.empty() && config.token_secret.empty())
+            throw std::invalid_argument("Remote broker bind requires a token or token secret");
         if (!config.plain) {
             if (config.cert_file.empty() || config.key_file.empty())
                 throw std::invalid_argument("TLS broker requires certificate and key files");
@@ -558,14 +613,25 @@ public:
         const Time deadline = Clock::now() + std::chrono::seconds(config_.run_seconds);
         std::cout << "Signaling broker listening on " << config_.bind << ':' << config_.port
                   << (config_.plain ? " (loopback plain)" : " (TLS)") << std::endl;
+        std::set<std::uint64_t> ready;
+        Time last_sweep = Clock::now() - std::chrono::seconds(1);
         while (Clock::now() < deadline) {
             accept_clients(deadline);
-            for (auto& entry : clients_) {
+            const bool sweep = Clock::now() >= last_sweep + std::chrono::milliseconds(200);
+            if (sweep)
+                last_sweep = Clock::now();
+            // Identify pump targets first: pump() may erase peers via fail paths.
+            std::vector<std::uint64_t> targets;
+            for (const auto& entry : clients_) {
+                if (sweep || ready.count(entry.first) || !entry.second->transport.handshake_done)
+                    targets.push_back(entry.first);
+            }
+            for (const std::uint64_t id : targets) {
                 if (Clock::now() >= deadline) break;
-                Client& client = *entry.second;
-                if (client.dead) continue;
-                try { pump(client); }
-                catch (const std::exception&) { fail(client, "CONNECTION_ERROR", false); }
+                Client* client = find(id);
+                if (!client || client->dead) continue;
+                try { pump(*client); }
+                catch (const std::exception&) { fail(*client, "CONNECTION_ERROR", false); }
             }
             for (auto it = clients_.begin(); it != clients_.end();) {
                 if (it->second->dead) {
@@ -573,7 +639,7 @@ public:
                     it = clients_.erase(it);
                 } else ++it;
             }
-            if (Clock::now() < deadline) wait_activity(deadline);
+            if (Clock::now() < deadline) ready = wait_activity(deadline);
         }
         // No worker threads: all sockets are nonblocking, so shutdown has no join
         // or peer-controlled wait. Queues/rooms are destroyed with this generation.
@@ -587,6 +653,7 @@ private:
     Context context_;
     OwnedSocket listener_;
     std::map<std::uint64_t, std::unique_ptr<Client>> clients_;
+    std::map<std::string, std::deque<Time>> hello_failures_;
     std::map<std::string, Room> rooms_;
     std::uint64_t next_id_ = 1;
     std::size_t queued_bytes_ = 0;
@@ -595,6 +662,14 @@ private:
     Client* find(std::uint64_t id) noexcept {
         const auto found = clients_.find(id);
         return found == clients_.end() ? nullptr : found->second.get();
+    }
+    bool note_hello_failure(Client& client) {
+        auto& attempts = hello_failures_[client.remote_ip.empty() ? "unknown" : client.remote_ip];
+        const auto now = Clock::now();
+        while (!attempts.empty() && attempts.front() < now - std::chrono::seconds(60))
+            attempts.pop_front();
+        attempts.push_back(now);
+        return attempts.size() >= kHelloFailureLimit;
     }
     bool room_ready(const Client& client) const noexcept { return client.ready; }
     bool can_queue(const Client& client, std::size_t bytes) const noexcept {
@@ -674,6 +749,16 @@ private:
                 configure_socket(accepted.fd);
                 auto client = std::make_unique<Client>();
                 client->id = next_id_++;
+                {
+                    sockaddr_storage peer{};
+                    SockLen peer_len = sizeof(peer);
+                    if (::getpeername(accepted.fd, reinterpret_cast<sockaddr*>(&peer), &peer_len) == 0) {
+                        char name[128]{};
+                        if (::getnameinfo(reinterpret_cast<sockaddr*>(&peer), peer_len, name,
+                                          sizeof(name), nullptr, 0, NI_NUMERICHOST) == 0)
+                            client->remote_ip = name;
+                    }
+                }
                 client->accepted = client->activity = Clock::now();
                 client->transport.fd = accepted.release();
                 if (context_) client->transport.attach_tls(context_.get(), true);
@@ -695,10 +780,21 @@ private:
     void hello(Client& client, const Bytes& frame) {
         Hello parsed;
         try { parsed = parse_hello(frame); }
-        catch (const std::exception&) { fail(client, "BAD_HELLO"); return; }
-        const bool token_matches = parsed.token.size() == config_.token.size() &&
-            (parsed.token.empty() || CRYPTO_memcmp(parsed.token.data(), config_.token.data(), parsed.token.size()) == 0);
-        if (!token_matches) { fail(client, "AUTH_FAILED"); return; }
+        catch (const std::exception&) {
+            fail(client, note_hello_failure(client) ? "RATE_LIMITED" : "BAD_HELLO");
+            return;
+        }
+        const bool token_matches = !config_.token_secret.empty()
+            ? verify_signed_token(config_.token_secret, parsed.token, parsed.room,
+                                  parsed.role == 1 ? "offer" : "answer",
+                                  static_cast<std::int64_t>(std::time(nullptr)))
+            : (parsed.token.size() == config_.token.size() &&
+               (parsed.token.empty() || CRYPTO_memcmp(parsed.token.data(), config_.token.data(), parsed.token.size()) == 0));
+        if (!token_matches) {
+            fail(client, note_hello_failure(client) ? "RATE_LIMITED" : "AUTH_FAILED");
+            return;
+        }
+        hello_failures_.erase(client.remote_ip);
         auto found = rooms_.find(parsed.room);
         if (found == rooms_.end()) {
             if (rooms_.size() >= kRoomLimit) { fail(client, "ROOM_LIMIT"); return; }
@@ -800,39 +896,45 @@ private:
         for (int i = 0; i < 8 && !client.dead && !client.closing; ++i)
             if (!read_one(client)) break;
     }
-    void wait_activity(Time deadline) {
-        fd_set read_set, write_set;
-        FD_ZERO(&read_set); FD_ZERO(&write_set);
-        FD_SET(listener_.fd, &read_set);
-        Socket largest = listener_.fd;
+    std::set<std::uint64_t> wait_activity(Time deadline) {
+        std::vector<pollfd> pfds;
+        std::vector<std::uint64_t> ids; // parallel to pfds; 0 = listener
+        pfds.push_back(pollfd{listener_.fd, POLLIN, 0});
+        ids.push_back(0);
         for (const auto& entry : clients_) {
             const Client& client = *entry.second;
             if (client.dead) continue;
-            const auto fd = client.transport.fd;
-            largest = (std::max)(largest, fd);
+            short events = 0;
             if (!client.transport.handshake_done) {
-                if (client.transport.handshake_want == Io::want_write) FD_SET(fd, &write_set);
-                else FD_SET(fd, &read_set);
-            } else if (client.read_retry_write) FD_SET(fd, &write_set);
-            else if (client.write_retry) {
-                if (client.write_want == Io::want_write) FD_SET(fd, &write_set);
-                else FD_SET(fd, &read_set);
+                events = static_cast<short>(client.transport.handshake_want == Io::want_write ? POLLOUT : POLLIN);
+            } else if (client.read_retry_write) {
+                events = POLLOUT;
+            } else if (client.write_retry) {
+                events = static_cast<short>(client.write_want == Io::want_write ? POLLOUT : POLLIN);
             } else {
-                if (!client.closing) FD_SET(fd, &read_set);
-                if (!client.outgoing.empty()) FD_SET(fd, &write_set);
+                if (!client.closing) events = static_cast<short>(events | POLLIN);
+                if (!client.outgoing.empty()) events = static_cast<short>(events | POLLOUT);
             }
+            if (events == 0) continue;
+            pfds.push_back(pollfd{client.transport.fd, events, 0});
+            ids.push_back(entry.first);
         }
-        const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
-        if (remaining <= 0) return;
-        const auto wait = (std::min)(remaining, std::int64_t(20000));
-        timeval timeout{};
-        timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(wait);
+        const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        std::set<std::uint64_t> ready;
+        if (remaining <= 0) return ready;
+        const auto wait =
+            static_cast<int>(std::min<std::int64_t>(static_cast<std::int64_t>(remaining), 20));
 #ifdef _WIN32
-        const int result = ::select(0, &read_set, &write_set, nullptr, &timeout);
+        const int result = ::WSAPoll(pfds.data(), static_cast<ULONG>(pfds.size()), wait);
 #else
-        const int result = ::select(largest + 1, &read_set, &write_set, nullptr, &timeout);
+        const int result = ::poll(pfds.data(), pfds.size(), wait);
 #endif
-        if (result < 0 && !interrupted(socket_error())) throw std::runtime_error("Broker select failed");
+        if (result < 0 && !interrupted(socket_error())) throw std::runtime_error("Broker poll failed");
+        if (result > 0)
+            for (std::size_t i = 0; i < pfds.size(); ++i)
+                if (pfds[i].revents != 0 && ids[i] != 0)
+                    ready.insert(ids[i]);
+        return ready;
     }
 };
 } // namespace
@@ -850,8 +952,10 @@ struct SignalChannel::Impl {
             throw std::invalid_argument("Invalid signaling channel configuration");
         if (config.plain && !loopback_name(config.host))
             throw std::invalid_argument("Plain signaling requires 127.0.0.1, ::1 or localhost");
+        if (config.plain && !config.https_proxy.empty())
+            throw std::invalid_argument("HTTPS proxy requires TLS signaling");
         const auto deadline = Clock::now() + Millis(timeout_ms);
-        transport.fd = connect_socket(config.host, config.port, deadline);
+        transport.fd = connect_socket(config.host, config.port, deadline, config.https_proxy);
         if (config.plain) { transport.handshake_done = true; return; }
         context = make_context(false);
         SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
@@ -957,6 +1061,56 @@ bool is_error(const Bytes& frame) noexcept {
 std::string error_message(const Bytes& frame) {
     if (!is_error(frame)) return {};
     return std::string(frame.begin() + 8, frame.end());
+}
+namespace {
+std::string token_mac_hex(std::string_view secret, std::string_view room, std::string_view role,
+                           std::int64_t expires) {
+    const std::string payload =
+        std::string(room) + "|" + std::string(role) + "|" + std::to_string(expires);
+    std::array<std::uint8_t, 32> mac{};
+    unsigned int size = 0;
+    if (!HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()),
+              reinterpret_cast<const unsigned char*>(payload.data()), payload.size(), mac.data(), &size) ||
+        size != mac.size())
+        throw std::runtime_error("Token HMAC failed");
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(64);
+    for (const std::uint8_t byte : mac) {
+        hex.push_back(digits[byte >> 4]);
+        hex.push_back(digits[byte & 15]);
+    }
+    return hex;
+}
+} // namespace
+std::string make_signed_token(std::string_view secret, std::string_view room, std::string_view role,
+                              std::int64_t expires_unix) {
+    if (secret.empty() || room.empty() || (role != "offer" && role != "answer"))
+        throw std::invalid_argument("Invalid signed-token parameters");
+    return std::to_string(expires_unix) + "." + token_mac_hex(secret, room, role, expires_unix);
+}
+bool verify_signed_token(std::string_view secret, std::string_view token, std::string_view room,
+                         std::string_view role, std::int64_t now_unix) {
+    if (secret.empty() || token.empty() || token.size() > 1024)
+        return false;
+    const auto dot = token.find('.');
+    if (dot == std::string_view::npos || dot == 0)
+        return false;
+    std::int64_t expires = 0;
+    try {
+        std::size_t used = 0;
+        expires = std::stoll(std::string(token.substr(0, dot)), &used);
+        if (used != dot)
+            return false;
+    } catch (...) {
+        return false;
+    }
+    if (expires < now_unix)
+        return false;
+    const std::string expected = token_mac_hex(secret, room, role, expires);
+    const auto given = token.substr(dot + 1);
+    return given.size() == expected.size() &&
+           CRYPTO_memcmp(given.data(), expected.data(), expected.size()) == 0;
 }
 int run_broker(const BrokerConfig& config) { socket_runtime(); return Broker(config).run(); }
 
