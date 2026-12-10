@@ -148,6 +148,10 @@ NativeP2P 核心库 (C++17)
 
 ## 12. 完成状态与仍需外部验证的边界
 
+P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_seconds`）与 broker 可配置空闲超时（`--idle-timeout-seconds`，默认 60s）配合，解决长连接 relay 被空闲踢线；`stream_write` 按在途未确认字节计的背压上限（`stream_queue_limit_bytes`，超限返回失败）；结构化错误码（`SessionError` + `on_error_code` 回调，C ABI 同步透传整数码）；`Session::diagnostics()` 与 C ABI JSON 快照（选路、计数器、ICE 诊断、RTT）；`Session::restart()` 同房间重配对（broker 对重复角色 HELLO 改为踢旧连接并新建房间代次，移动端断线重连受益）；GitHub Actions 新增 ASan/UBSan job 与 tag 驱动 Release job（产物多平台打包 + SHA256SUMS，未打 tag 实测前_release job 本身未验证_）。
+
+
+
 已在仓库内实现并回归验证：SDK 配置/预置切换、`Session` 引擎（信令/LAN 两种 rendezvous、PSK 与 X25519 两种身份、预测调度、NAT-PMP/UPnP 映射候选、TURN 凭据注入、数据面信令中继兜底、Datagram + 可靠 Stream）、C ABI、poll 化 broker（短时 HMAC token、HELLO 限流）、托管 TURN 凭据拉取与签发参考服务（coturn auth-secret 与 Cloudflare 两分支）、Android Java/JNI 与 iOS Swift 绑定源码、`p2p_sdk_demo` 演示程序。
 
 仍需真实环境验证（当前开发机不可达，非代码缺项）：

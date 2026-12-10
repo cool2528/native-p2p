@@ -36,6 +36,11 @@ typedef struct {
     void (*on_path)(void *user, const char *path);
     void (*on_error)(void *user, const char *error);
     int (*confirm_pairing)(void *user, const char *sas); // NULL = accept
+    // Structured error twin of on_error with the SessionError code values
+    // (0 none, 1 invalid_config, 2 signaling_connect, 3 signaling_rejected,
+    // 4 auth_failed, 5 pairing_rejected, 6 ice_failed, 7 connect_timeout,
+    // 8 peer_left, 9 protocol_error, 10 internal).
+    void (*on_error_code)(void *user, int code, const char *error);
     void *user;
 } np2p_config_t;
 
@@ -44,6 +49,10 @@ const char *np2p_last_error(void); // thread-local, valid until next API call
 
 np2p_engine_t *np2p_engine_create(const np2p_config_t *config); // NULL on error
 int np2p_engine_start(np2p_engine_t *engine);                   // 0 ok, -1 error
+int np2p_engine_restart(np2p_engine_t *engine);                 // re-pair transport, 0 ok
+// Writes a JSON diagnostics snapshot; returns the required length (excluding
+// NUL), or -1 on error. Pass buffer=NULL to query the length.
+int np2p_diagnostics_json(np2p_engine_t *engine, char *buffer, size_t capacity);
 void np2p_engine_stop(np2p_engine_t *engine);
 void np2p_engine_destroy(np2p_engine_t *engine); // stops first
 

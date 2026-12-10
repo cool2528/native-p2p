@@ -94,11 +94,12 @@ public final class NativeP2P {
             let text = String(cString: path)
             box.queue.async { box.listener?.onPath(text) }
         }
-        cConfig.on_error = { user, error in
+        // Errors arrive via on_error_code only (code-prefixed), avoiding duplicates.
+        cConfig.on_error_code = { user, code, error in
             guard let user, let error else { return }
             let box = Unmanaged<ListenerBox>.fromOpaque(user).takeUnretainedValue()
             let text = String(cString: error)
-            box.queue.async { box.listener?.onError(text) }
+            box.queue.async { box.listener?.onError("code=\(code): \(text)") }
         }
         cConfig.confirm_pairing = { user, sas in
             guard let user, let sas else { return 0 }
@@ -161,6 +162,24 @@ public final class NativeP2P {
 
     public func stop() {
         if let engine { np2p_engine_stop(engine) }
+    }
+
+    /// Re-pair the transport on the same rendezvous (fresh ICE credentials).
+    public func restart() {
+        guard let engine, np2p_engine_restart(engine) == 0 else {
+            preconditionFailure("np2p_engine_restart failed: \(String(cString: np2p_last_error()))")
+        }
+    }
+
+    /// JSON diagnostics snapshot (counters, selected pair, ICE diagnostics).
+    public var diagnosticsJson: String {
+        guard let engine else { return "{}" }
+        let needed = np2p_diagnostics_json(engine, nil, 0)
+        guard needed > 0 else { return "{}" }
+        var buffer = [CChar](repeating: 0, count: needed + 1)
+        let written = np2p_diagnostics_json(engine, &buffer, buffer.count)
+        guard written > 0 else { return "{}" }
+        return String(bytes: buffer[..<written].map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? "{}"
     }
 
     @discardableResult

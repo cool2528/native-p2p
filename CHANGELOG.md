@@ -4,6 +4,7 @@
 
 - SDK 化第一步：新增 `p2p_sdk` 配置层（`SdkConfig` 与 8 个命名预置，经 `p2p_peer --preset` 切换），内置 Cloudflare/Google/Nextcloud 免费 STUN 池（原 Mozilla 端点已无 DNS 记录，2026 年实测替换）、托管 TURN 凭据回调校验与 fail-closed 能力门；新增 `scripts/test_free_schemes.py` 免费方案测试矩阵与 `sdk_config` 单元套件。
 - SDK 引擎与移动绑定：新增 `p2p_session` 引擎（信令/LAN rendezvous、预测调度、NAT-PMP/UPnP 映射、TURN 凭据注入、信令中继兜底、Datagram+可靠 Stream）、协议 v2 身份（X25519+Ed25519+SAS）、C ABI 门面与 `p2p_sdk_demo`；broker 升级 poll 并发泵、短时 HMAC token 与 HELLO 限流，客户端支持 HTTPS CONNECT 代理；新增托管 TURN 凭据拉取与签发参考服务（coturn/Cloudflare）、Android(JNI/Java) 与 iOS(Swift) 绑定源码。详见 `docs/public-sdk-design.md` §12 的完成状态与外部验证边界。
+- P0 生产化：relay 心跳帧 + broker 空闲超时可配置、Stream 背压上限、结构化错误码（`SessionError`）与诊断快照（`Session::diagnostics` / C ABI JSON）、`Session::restart` 同房间重配对（broker 重复角色绑定改为踢旧连接）、CI 新增 ASan/UBSan job 与 tag 驱动 Release job。
 - 0.2.0：新增 `--version` 版本辨识，默认手动配对自动等待回应导入，不再要求 `go`；显式 `--wait-go` 保留旧流程。
 - 增加 per-agent PAC 等待配置和无凭据 ICE 检查计数，默认手动模式使用 IPv4；增加超过 60 秒复制等待回归。
 - 新增 `--manual` 手动配对：保持同一个 ICE socket，通过私下交换 OFFER/ANSWER 码直接配对，无需信令服务。

@@ -588,7 +588,8 @@ class Broker final {
 public:
     explicit Broker(const BrokerConfig& config)
         : config_(config), context_(nullptr, SSL_CTX_free) {
-        if (config.port == 0 || config.run_seconds <= 0 || config.run_seconds > 86400 ||
+        if (config.port == 0 || config.idle_timeout_ms < 0 || config.idle_timeout_ms > 3600000 ||
+            config.run_seconds <= 0 || config.run_seconds > 86400 ||
             config.max_clients == 0 || config.max_clients > kClientLimit || config.token.size() > 1024 ||
             config.token_secret.size() > 1024 || has_nul(config.token_secret) ||
             has_nul(config.bind) || has_nul(config.cert_file) || has_nul(config.key_file))
@@ -800,9 +801,25 @@ private:
             if (rooms_.size() >= kRoomLimit) { fail(client, "ROOM_LIMIT"); return; }
             found = rooms_.emplace(parsed.room, Room{}).first;
         }
-        auto& slot = parsed.role == 1 ? found->second.offer : found->second.answer;
-        if (slot != 0) { fail(client, "DUPLICATE_ROLE"); return; }
-        slot = client.id;
+        // Reconnect/restart: a fresh HELLO for an occupied role replaces the
+        // stale connection (tearing down the old room generation; the other
+        // peer is notified with PEER_LEFT and may rejoin). Re-locate the room
+        // iterator after fail() erases it -- never hold a reference across it.
+        if ((parsed.role == 1 ? found->second.offer : found->second.answer) != 0) {
+            Client* stale = find(parsed.role == 1 ? found->second.offer : found->second.answer);
+            if (stale) {
+                fail(*stale, "REPLACED", false);
+                found = rooms_.find(parsed.room);
+                if (found == rooms_.end()) {
+                    if (rooms_.size() >= kRoomLimit) { fail(client, "ROOM_LIMIT"); return; }
+                    found = rooms_.emplace(parsed.room, Room{}).first;
+                }
+            }
+        }
+        if (parsed.role == 1)
+            found->second.offer = client.id;
+        else
+            found->second.answer = client.id;
         client.room = parsed.room; client.role = parsed.role; client.joined = true;
         if (found->second.offer != 0 && found->second.answer != 0) {
             Client* offer = find(found->second.offer);
@@ -878,7 +895,11 @@ private:
         if (!client.closing && !client.joined && now >= client.accepted + kHelloTimeout) {
             fail(client, "HELLO_TIMEOUT"); return;
         }
-        if (!client.closing && now >= client.activity + kIdleTimeout) { fail(client, "IDLE_TIMEOUT"); return; }
+        if (!client.closing && config_.idle_timeout_ms > 0 &&
+            now >= client.activity + Millis(config_.idle_timeout_ms)) {
+            fail(client, "IDLE_TIMEOUT");
+            return;
+        }
         if (!client.closing && client.framer.expired(now)) { fail(client, "FRAME_TIMEOUT"); return; }
         if (!client.transport.handshake_done) { (void)client.transport.handshake(); return; }
         if (client.read_retry_write) {

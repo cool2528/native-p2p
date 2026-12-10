@@ -101,6 +101,10 @@ np2p_engine_t *np2p_engine_create(const np2p_config_t *config) {
             cb.on_path = [raw](const std::string &path) { raw->cfg.on_path(raw->cfg.user, path.c_str()); };
         if (config->on_error)
             cb.on_error = [raw](const std::string &error) { raw->cfg.on_error(raw->cfg.user, error.c_str()); };
+        if (config->on_error_code)
+            cb.on_error_code = [raw](p2p::SessionError code, const std::string &error) {
+                raw->cfg.on_error_code(raw->cfg.user, static_cast<int>(code), error.c_str());
+            };
         if (config->confirm_pairing) {
             cfg.pairing_confirm = [raw](const std::string &sas) {
                 return raw->cfg.confirm_pairing(raw->cfg.user, sas.c_str()) != 0;
@@ -123,6 +127,52 @@ int np2p_engine_start(np2p_engine_t *engine) {
     } catch (const std::exception &e) {
         return fail_with(e.what());
     }
+}
+
+int np2p_engine_restart(np2p_engine_t *engine) {
+    if (!engine || !engine->session)
+        return fail_with("engine is null");
+    try {
+        engine->session->restart();
+        return 0;
+    } catch (const std::exception &e) {
+        return fail_with(e.what());
+    }
+}
+
+int np2p_diagnostics_json(np2p_engine_t *engine, char *buffer, size_t capacity) {
+    if (!engine || !engine->session)
+        return fail_with("engine is null"), -1;
+    const auto d = engine->session->diagnostics();
+    auto esc = [](const std::string &text) {
+        std::string out;
+        for (const char c : text) {
+            if (c == '"' || c == '\\')
+                out.push_back('\\');
+            out.push_back(c);
+        }
+        return out;
+    };
+    const std::string json =
+        "{\"connected\":" + std::string(d.connected ? "true" : "false") +
+        ",\"path\":\"" + esc(d.path) + "\",\"ice_state\":\"" + esc(d.ice_state) +
+        "\",\"selected_local\":\"" + esc(d.selected_local) + "\",\"selected_remote\":\"" +
+        esc(d.selected_remote) + "\",\"nat_profile\":\"" + esc(d.nat_profile) +
+        "\",\"datagrams_sent\":" + std::to_string(d.datagrams_sent) +
+        ",\"datagrams_received\":" + std::to_string(d.datagrams_received) +
+        ",\"stream_bytes_sent\":" + std::to_string(d.stream_bytes_sent) +
+        ",\"stream_bytes_received\":" + std::to_string(d.stream_bytes_received) +
+        ",\"retransmits\":" + std::to_string(d.retransmits) +
+        ",\"dropped_outbound\":" + std::to_string(d.dropped_outbound) +
+        ",\"rtt_ema_ms\":" + std::to_string(d.rtt_ema_ms) +
+        ",\"ice_candidate_pairs\":" + std::to_string(d.ice_candidate_pairs) +
+        ",\"ice_failed_candidate_pairs\":" + std::to_string(d.ice_failed_candidate_pairs) +
+        ",\"binding_requests_authenticated\":" + std::to_string(d.binding_requests_authenticated) +
+        ",\"check_responses_authenticated\":" + std::to_string(d.check_responses_authenticated) +
+        "}";
+    if (buffer && capacity > json.size())
+        std::memcpy(buffer, json.c_str(), json.size() + 1);
+    return static_cast<int>(json.size());
 }
 
 void np2p_engine_stop(np2p_engine_t *engine) {

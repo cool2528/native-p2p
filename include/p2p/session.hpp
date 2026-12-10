@@ -12,6 +12,45 @@
 
 namespace p2p {
 
+enum class SessionError {
+    None = 0,
+    InvalidConfig = 1,
+    SignalingConnect = 2,
+    SignalingRejected = 3,
+    AuthFailed = 4,
+    PairingRejected = 5,
+    IceFailed = 6,
+    ConnectTimeout = 7,
+    PeerLeft = 8,
+    ProtocolError = 9,
+    Internal = 10,
+};
+std::string to_string(SessionError error);
+
+// Point-in-time snapshot for supportability/telemetry. Updated by the worker
+// thread; credential-bearing fields (candidates contain ICE passwords via the
+// description, not via these strings) are intentionally limited to the
+// selected pair lines the user already knows from events.
+struct SessionDiagnostics {
+    bool connected = false;
+    std::string path; // "", direct, relay
+    std::string ice_state;
+    std::string selected_local;
+    std::string selected_remote;
+    std::string nat_profile; // last classification fed to prediction, if any
+    std::uint64_t datagrams_sent = 0;
+    std::uint64_t datagrams_received = 0;
+    std::uint64_t stream_bytes_sent = 0;     // payload bytes first transmitted
+    std::uint64_t stream_bytes_received = 0; // payload bytes delivered in order
+    std::uint64_t retransmits = 0;
+    std::uint64_t dropped_outbound = 0; // queue-full / test loss drops
+    double rtt_ema_ms = 0;
+    std::uint32_t ice_candidate_pairs = 0;
+    std::uint32_t ice_failed_candidate_pairs = 0;
+    std::uint64_t binding_requests_authenticated = 0;
+    std::uint64_t check_responses_authenticated = 0;
+};
+
 struct SessionConfig {
     SdkConfig sdk;
 
@@ -34,6 +73,10 @@ struct SessionConfig {
     std::string bind_address; // empty = all interfaces (dual-stack gathering)
     int connect_timeout_seconds = 30;
     int relay_after_seconds = 10; // signaling-relay fallback delay (WssRelay mode)
+    int relay_heartbeat_seconds = 10; // relay-mode heartbeat cadence; 0 disables
+    // Backpressure bound for stream_write: queued-but-unacked payload bytes.
+    // 0 means unlimited (not recommended for public apps).
+    std::size_t stream_queue_limit_bytes = 8u * 1024 * 1024;
 
     // IdentityMode::PskShared key material.
     Key psk{};
@@ -56,6 +99,8 @@ struct SessionCallbacks {
     std::function<void(std::uint32_t stream_id)> on_stream_eof;
     std::function<void(const std::string &path)> on_path; // direct|relay, on change
     std::function<void(const std::string &error)> on_error;
+    // Structured twin of on_error; on_error still fires for compatibility.
+    std::function<void(SessionError code, const std::string &error)> on_error_code;
 };
 
 // One paired session. All heavy work runs on a single internal thread that owns
@@ -70,6 +115,13 @@ class Session {
     Session &operator=(const Session &) = delete;
 
     void start(); // spawns the worker; throws on invalid config
+    // Tear down the current transport and re-pair on the same rendezvous
+    // (fresh ICE credentials and session nonces). Queued-but-unsent
+    // datagrams/app stream writes survive; in-flight stream state does not
+    // (the peer sees a new sub-session). Both endpoints must restart, in any
+    // order. Throws if called from inside a callback.
+    void restart();
+    SessionDiagnostics diagnostics() const;
     // Idempotent (not from inside a callback). Outbound datagrams still queued
     // at stop time may be dropped; stream data already handed to the transport
     // makes no delivery guarantee after stop either.

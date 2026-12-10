@@ -3,6 +3,7 @@ name: Build and Test
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
@@ -209,3 +210,77 @@ jobs:
           path: ci-logs/*.log
           if-no-files-found: ignore
           retention-days: 14
+
+  sanitizers:
+    name: sanitizers-linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install OpenSSL headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libssl-dev
+      - name: Configure sanitizer build
+        run: |
+          cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug \
+            -DCMAKE_C_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
+            -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            > configure.log 2>&1 || { tail -30 configure.log; echo "::error::SANITIZER CONFIGURE: $(grep -A4 'CMake Error' configure.log | head -8 | tr '\n\r' '  ')"; exit 1; }
+      - name: Build tests with sanitizers
+        run: |
+          cmake --build build-san --target p2p_tests -j > build.log 2>&1 || { grep -E "error:" build.log | head -20; echo "::error::SANITIZER BUILD: $(grep -E 'error:' build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
+      - name: Run tests under ASan/UBSan
+        run: |
+          ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-san/bin/p2p_tests 2>&1 | tee sanitizer-tests.log | grep -E '"suite":"(all|session_engine|identity_v2|netmap)"'
+          test "${PIPESTATUS[0]}" -eq 0
+
+  release:
+    name: release
+    needs: [build, android, ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Collect run artifacts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-assets
+          curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
+            > artifacts.json
+          jq -r '.artifacts[] | select(.name | startswith("diagnostics") | not) | "\(.id) \(.name)"' artifacts.json > artifact-list.txt
+          cat artifact-list.txt
+          while read -r id name; do
+            curl -sL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$id/zip" \
+              -o "release-assets/$name.zip"
+          done < artifact-list.txt
+          mkdir -p release-assets/extracted
+          for z in release-assets/*.zip; do unzip -o -q "$z" -d "release-assets/extracted/$(basename "$z" .zip)" || true; done
+          find release-assets/extracted -type f \( -name '*.so' -o -name '*.a' \) -exec cp -n {} release-assets/ \; || true
+          (cd release-assets && find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.so' -o -name '*.a' \) | sort | xargs -r sha256sum > SHA256SUMS.txt)
+          ls -lh release-assets
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --title "NativeP2P ${{ github.ref_name }}" \
+            --generate-notes \
+            release-assets/*.zip release-assets/*.so release-assets/*.a release-assets/SHA256SUMS.txt

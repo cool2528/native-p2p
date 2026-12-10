@@ -53,6 +53,17 @@ public final class NativeP2P implements AutoCloseable {
         if (nativeStart(handle) != 0) throw new IllegalStateException("start failed: " + nativeLastError());
     }
 
+    /** Re-pair the transport on the same rendezvous (fresh ICE credentials). */
+    public synchronized void restart() {
+        if (handle == 0) throw new IllegalStateException("closed");
+        if (nativeRestart(handle) != 0) throw new IllegalStateException("restart failed: " + nativeLastError());
+    }
+
+    /** JSON diagnostics snapshot (counters, selected pair, ICE diagnostics). */
+    public synchronized String diagnosticsJson() {
+        return handle == 0 ? "{}" : nativeDiagnosticsJson(handle);
+    }
+
     public synchronized int sendDatagram(byte[] data) {
         return handle == 0 ? -1 : nativeSendDatagram(handle, data);
     }
@@ -88,6 +99,8 @@ public final class NativeP2P implements AutoCloseable {
             String turnUsername, String turnPassword, String lanTarget, int timeoutSeconds,
             Object listener);
     private static native int nativeStart(long handle);
+    private static native int nativeRestart(long handle);
+    private static native String nativeDiagnosticsJson(long handle);
     private static native void nativeDestroy(long handle);
     private static native int nativeSendDatagram(long handle, byte[] data);
     private static native int nativeStreamWrite(long handle, int streamId, byte[] data);

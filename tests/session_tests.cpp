@@ -326,6 +326,126 @@ int run_session_tests() {
         np2p_engine_destroy(eanswer);
     }
 
+    // --- Case 5: stream backpressure is bounded and reported ---
+    {
+        auto cfg = broker_config("sess-bp-1", true, broker_port);
+        cfg.stream_queue_limit_bytes = 1024;
+        Session session(cfg, SessionCallbacks{});
+        check(session.stream_write(1, Bytes(600, 0xAB)), "backpressure first write rejected");
+        check(!session.stream_write(1, Bytes(600, 0xCD)), "backpressure limit not enforced");
+        check(session.stream_write(2, Bytes(424, 0xEF)), "backpressure exact-limit write rejected");
+    }
+
+    // --- Case 6: diagnostics snapshot + restart re-pairing ---
+    {
+        Recorder offer_rec, answer_rec;
+        std::atomic<int> offer_error_code{-1};
+        SessionCallbacks offer_cb, answer_cb;
+        offer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.datagrams.push_back(data);
+        };
+        offer_cb.on_error_code = [&](SessionError code, const std::string &) {
+            offer_error_code = static_cast<int>(code);
+        };
+        answer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(answer_rec.mutex);
+            answer_rec.datagrams.push_back(data);
+        };
+        Session offer{broker_config("sess-restart-1", true, broker_port), offer_cb};
+        Session answer{broker_config("sess-restart-1", false, broker_port), answer_cb};
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return offer.connected() && answer.connected(); }, 15),
+              "restart-case sessions did not connect");
+        check(offer.send_datagram(Bytes{'b', '1'}), "pre-restart send rejected");
+        check(wait_until([&] { return answer_rec.datagram_count() == 1; }, 10),
+              "pre-restart datagram missing");
+        check(wait_until(
+                  [&] {
+                      const auto diag = offer.diagnostics();
+                      return diag.path == "direct" && diag.ice_candidate_pairs >= 1 &&
+                             diag.datagrams_sent >= 1 && !diag.selected_remote.empty();
+                  },
+                  8),
+              "diagnostics snapshot incomplete");
+        const auto diag = offer.diagnostics();
+        check(diag.selected_remote.find("candidate:") != std::string::npos,
+              "diagnostics selected_remote malformed");
+        offer.restart();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        answer.restart();
+        check(wait_until([&] { return offer.connected() && answer.connected(); }, 15),
+              "sessions did not reconnect after restart");
+        check(offer.send_datagram(Bytes{'b', '2'}), "post-restart send rejected");
+        check(wait_until([&] { return answer_rec.datagram_count() == 2; }, 10),
+              "post-restart datagram missing");
+        check(offer_error_code.load() == -1, "unexpected error during restart case");
+        offer.stop();
+        answer.stop();
+    }
+
+    // --- Case 7: wrong PSK surfaces the structured AuthFailed code ---
+    {
+        Recorder rec;
+        std::atomic<int> code{-1};
+        SessionCallbacks cb;
+        cb.on_error_code = [&](SessionError c, const std::string &message) {
+            code = static_cast<int>(c);
+            std::lock_guard<std::mutex> lock(rec.mutex);
+            rec.error = message;
+        };
+        auto answer_cfg = broker_config("sess-auth-1", false, broker_port);
+        answer_cfg.psk[0] ^= 0xFF;
+        Session offer{broker_config("sess-auth-1", true, broker_port), cb};
+        Session answer{answer_cfg, SessionCallbacks{}};
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return code.load() == static_cast<int>(SessionError::AuthFailed); }, 15),
+              "wrong-PSK did not surface AuthFailed");
+        offer.stop();
+        answer.stop();
+    }
+
+    // --- Case 8: broker idle timeout drops silent joined clients ---
+    {
+        const std::uint16_t idle_port = free_tcp_port();
+        std::thread idle_broker([](std::uint16_t port) {
+            try {
+                BrokerConfig broker;
+                broker.bind = "127.0.0.1";
+                broker.port = port;
+                broker.plain = true;
+                broker.idle_timeout_ms = 1200;
+                broker.run_seconds = 30;
+                run_broker(broker);
+            } catch (...) {
+            }
+        }, idle_port);
+        idle_broker.detach();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        SignalChannel::Config sc;
+        sc.host = "127.0.0.1";
+        sc.port = idle_port;
+        sc.plain = true;
+        sc.timeout_ms = 10000;
+        SignalChannel offer(sc), answer(sc);
+        offer.send(make_hello("idle-room", "offer", ""));
+        answer.send(make_hello("idle-room", "answer", ""));
+        auto ready = [](SignalChannel &channel) {
+            for (int i = 0; i < 50; ++i) {
+                auto frame = channel.receive(200);
+                if (frame && is_ready(*frame))
+                    return true;
+            }
+            return false;
+        };
+        check(ready(offer) && ready(answer), "idle-case READY not received");
+        std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+        auto frame = offer.receive(3000);
+        check(frame && is_error(*frame), "idle client was not dropped by broker");
+    }
+
     std::cout << "{\"suite\":\"session_engine\",\"status\":\"PASS\",\"checks\":" << checks << "}"
               << std::endl;
     return 0;

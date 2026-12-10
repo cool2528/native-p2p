@@ -248,6 +248,27 @@ JNIEXPORT jint JNICALL Java_com_nativep2p_NativeP2P_nativeStart(JNIEnv *, jclass
     return holder && holder->engine ? np2p_engine_start(holder->engine) : -1;
 }
 
+JNIEXPORT jint JNICALL Java_com_nativep2p_NativeP2P_nativeRestart(JNIEnv *, jclass, jlong handle) {
+    Holder *holder = as_holder(handle);
+    return holder && holder->engine ? np2p_engine_restart(holder->engine) : -1;
+}
+
+JNIEXPORT jstring JNICALL Java_com_nativep2p_NativeP2P_nativeDiagnosticsJson(JNIEnv *env, jclass,
+                                                                             jlong handle) {
+    Holder *holder = as_holder(handle);
+    if (!holder || !holder->engine)
+        return env->NewStringUTF("{}");
+    const int needed = np2p_diagnostics_json(holder->engine, nullptr, 0);
+    if (needed < 0)
+        return env->NewStringUTF("{}");
+    std::string buffer(static_cast<std::size_t>(needed) + 1, '\0');
+    const int written = np2p_diagnostics_json(holder->engine, buffer.data(), buffer.size());
+    if (written < 0)
+        return env->NewStringUTF("{}");
+    buffer.resize(static_cast<std::size_t>(written));
+    return env->NewStringUTF(buffer.c_str());
+}
+
 JNIEXPORT void JNICALL Java_com_nativep2p_NativeP2P_nativeDestroy(JNIEnv *env, jclass, jlong handle) {
     Holder *holder = as_holder(handle);
     if (!holder)

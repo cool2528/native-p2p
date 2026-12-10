@@ -75,6 +75,10 @@ struct BrokerConfig {
     // When set, HELLO tokens must be short-lived HMAC tokens (above) instead
     // of the shared static token. The secret is never logged.
     std::string token_secret;
+    // Drop joined clients idle longer than this (0 = disabled). Long-lived
+    // relay sessions must send application traffic (e.g. Session heartbeats)
+    // more often than this.
+    int idle_timeout_ms = 60000;
     int run_seconds = 60;
     std::size_t max_clients = 1024;
 };

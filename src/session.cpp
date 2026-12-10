@@ -110,6 +110,12 @@ void set_nonblocking(Socket fd) {
 #endif
 }
 
+struct SessionFailure : std::runtime_error {
+    SessionError code;
+    SessionFailure(SessionError c, const std::string &message)
+        : std::runtime_error(message), code(c) {}
+};
+
 bool send_all(Socket fd, const std::uint8_t *data, std::size_t size, int timeout_ms) {
     std::size_t sent = 0;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
@@ -169,7 +175,8 @@ class BrokerRendezvous final : public Rendezvous {
             if (!frame)
                 continue;
             if (is_error(*frame))
-                throw std::runtime_error("Signaling broker rejected session: " + error_message(*frame));
+                throw SessionFailure(SessionError::SignalingRejected,
+                                     "Signaling broker rejected session: " + error_message(*frame));
             if (is_ready(*frame))
                 return;
             throw std::runtime_error("Expected signaling READY");
@@ -503,7 +510,25 @@ std::uint16_t pick_free_udp_port() {
         return 0;
     return sock_local_port(sock.fd);
 }
+
 } // namespace
+
+std::string to_string(SessionError error) {
+    switch (error) {
+    case SessionError::None: return "none";
+    case SessionError::InvalidConfig: return "invalid_config";
+    case SessionError::SignalingConnect: return "signaling_connect";
+    case SessionError::SignalingRejected: return "signaling_rejected";
+    case SessionError::AuthFailed: return "auth_failed";
+    case SessionError::PairingRejected: return "pairing_rejected";
+    case SessionError::IceFailed: return "ice_failed";
+    case SessionError::ConnectTimeout: return "connect_timeout";
+    case SessionError::PeerLeft: return "peer_left";
+    case SessionError::ProtocolError: return "protocol_error";
+    case SessionError::Internal: return "internal";
+    }
+    return "internal";
+}
 
 struct Session::Impl {
     SessionConfig cfg;
@@ -520,6 +545,14 @@ struct Session::Impl {
     std::deque<std::pair<std::uint32_t, Bytes>> stream_pending;
     std::set<std::uint32_t> stream_fin_requests;
     std::string path;
+    SessionDiagnostics diag_; // guarded by mutex
+    std::atomic<std::uint64_t> datagrams_sent_{0};
+    std::atomic<std::uint64_t> datagrams_received_{0};
+    std::atomic<std::uint64_t> stream_bytes_sent_{0};
+    std::atomic<std::uint64_t> stream_bytes_received_{0};
+    std::atomic<std::uint64_t> retransmits_{0};
+    std::atomic<std::uint64_t> dropped_outbound_{0};
+    std::atomic<std::size_t> stream_queued_bytes_{0};
 
     void set_path(const std::string &value) {
         {
@@ -527,6 +560,7 @@ struct Session::Impl {
             if (path == value)
                 return;
             path = value;
+            diag_.path = value;
         }
         if (cb.on_path)
             cb.on_path(value);
@@ -586,12 +620,47 @@ void Session::stop() {
     }
 }
 
+void Session::restart() {
+    if (!impl_->started.load())
+        throw std::runtime_error("Session not started");
+    if (impl_->worker.joinable() && impl_->worker.get_id() == std::this_thread::get_id())
+        throw std::runtime_error("restart() must not be called from inside a callback");
+    stop();
+    impl_->stopping = false;
+    impl_->is_connected = false;
+    impl_->stream_queued_bytes_ = 0;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->path.clear();
+        impl_->diag_ = SessionDiagnostics{};
+    }
+    impl_->worker = std::thread([this] { impl_->run(); });
+}
+
+SessionDiagnostics Session::diagnostics() const {
+    SessionDiagnostics out;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        out = impl_->diag_;
+    }
+    out.connected = impl_->is_connected.load();
+    out.datagrams_sent = impl_->datagrams_sent_.load();
+    out.datagrams_received = impl_->datagrams_received_.load();
+    out.stream_bytes_sent = impl_->stream_bytes_sent_.load();
+    out.stream_bytes_received = impl_->stream_bytes_received_.load();
+    out.retransmits = impl_->retransmits_.load();
+    out.dropped_outbound = impl_->dropped_outbound_.load();
+    return out;
+}
+
 bool Session::send_datagram(const Bytes &data) {
     if (data.size() > 997)
         return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
-    if (impl_->datagrams.size() >= 4096)
+    if (impl_->datagrams.size() >= 4096) {
+        impl_->dropped_outbound_++;
         return false;
+    }
     impl_->datagrams.push_back(data);
     return true;
 }
@@ -599,6 +668,13 @@ bool Session::send_datagram(const Bytes &data) {
 bool Session::stream_write(std::uint32_t stream_id, const Bytes &data) {
     if (data.empty())
         return true;
+    const std::size_t limit = impl_->cfg.stream_queue_limit_bytes;
+    const std::size_t before = impl_->stream_queued_bytes_.fetch_add(data.size());
+    if (limit != 0 && before + data.size() > limit) {
+        impl_->stream_queued_bytes_ -= data.size();
+        impl_->dropped_outbound_++;
+        return false; // backpressure: retry after acks drain the queue
+    }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->stream_pending.emplace_back(stream_id, data);
     return true;
@@ -618,7 +694,9 @@ std::string Session::selected_path() const {
 }
 
 void Session::Impl::run() {
-    auto fail = [this](const std::string &message) {
+    auto fail = [this](SessionError code, const std::string &message) {
+        if (cb.on_error_code)
+            cb.on_error_code(code, message);
         if (cb.on_error)
             cb.on_error(message);
         if (cb.on_state)
@@ -632,12 +710,18 @@ void Session::Impl::run() {
 
         // --- rendezvous ---
         std::unique_ptr<Rendezvous> channel;
-        if (cfg.sdk.signaling_mode == SignalingMode::LanDiscovery) {
-            channel = make_lan_rendezvous(cfg);
-        } else {
-            const std::string token = cfg.signal_token_provider ? cfg.signal_token_provider()
-                                                                : cfg.signal_token;
-            channel = std::make_unique<BrokerRendezvous>(cfg, token);
+        try {
+            if (cfg.sdk.signaling_mode == SignalingMode::LanDiscovery) {
+                channel = make_lan_rendezvous(cfg);
+            } else {
+                const std::string token = cfg.signal_token_provider ? cfg.signal_token_provider()
+                                                                    : cfg.signal_token;
+                channel = std::make_unique<BrokerRendezvous>(cfg, token);
+            }
+        } catch (const SessionFailure &) {
+            throw;
+        } catch (const std::exception &e) {
+            throw SessionFailure(SessionError::SignalingConnect, e.what());
         }
 
         // --- identity handshake ---
@@ -656,11 +740,11 @@ void Session::Impl::run() {
                 packet = channel->recv_frame(100);
             }
             if (!packet)
-                throw std::runtime_error("Peer identity handshake timed out");
+                throw SessionFailure(SessionError::ConnectTimeout, "Peer identity handshake timed out");
             auto verified =
                 verify_auth_hello_v2(*local_eph, cfg.room, !cfg.offer, cfg.peer_identity_public, *packet);
             if (!verified)
-                throw std::runtime_error("Peer identity authentication failed");
+                throw SessionFailure(SessionError::AuthFailed, "Peer identity authentication failed");
             peer_nonce = verified->nonce;
             session_key = verified->shared_secret;
             if (cfg.pairing_confirm) {
@@ -673,7 +757,8 @@ void Session::Impl::run() {
                 const std::string sas = pairing_sas(session_key, cfg.room, offer_eph, answer_eph,
                                                     offer_nonce, answer_nonce);
                 if (!cfg.pairing_confirm(sas))
-                    throw std::runtime_error("Pairing confirmation rejected by user");
+                    throw SessionFailure(SessionError::PairingRejected,
+                                         "Pairing confirmation rejected by user");
             }
             OPENSSL_cleanse(verified->shared_secret.data(), verified->shared_secret.size());
         } else {
@@ -683,10 +768,10 @@ void Session::Impl::run() {
             while (Clock::now() < deadline && !packet)
                 packet = channel->recv_frame(100);
             if (!packet)
-                throw std::runtime_error("Peer authentication timed out");
+                throw SessionFailure(SessionError::ConnectTimeout, "Peer authentication timed out");
             auto verified = verify_auth_hello(cfg.psk, cfg.room, !cfg.offer, *packet);
             if (!verified)
-                throw std::runtime_error("Peer room-key authentication failed");
+                throw SessionFailure(SessionError::AuthFailed, "Peer room-key authentication failed");
             peer_nonce = *verified;
             session_key = cfg.psk;
         }
@@ -784,6 +869,7 @@ void Session::Impl::run() {
             Clock::time_point sent{};
             Clock::time_point first_sent{};
             int attempts = 0;
+            std::size_t payload_len = 0;
         };
         struct SendState {
             std::deque<Bytes> chunks;
@@ -814,6 +900,10 @@ void Session::Impl::run() {
         bool announced_connected = false;
         auto mark_connected = [&]() {
             is_connected = true;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                diag_.connected = true;
+            }
             if (!announced_connected) {
                 announced_connected = true;
                 if (cb.on_state)
@@ -824,8 +914,10 @@ void Session::Impl::run() {
         std::function<void(const Bytes &)> transmit_plain = [&](const Bytes &plain) {
             Bytes packet = cipher.seal(1, plain);
             if (cfg.test_drop_percent > 0 &&
-                static_cast<int>(drop_rng() % 100) < cfg.test_drop_percent)
+                static_cast<int>(drop_rng() % 100) < cfg.test_drop_percent) {
+                dropped_outbound_++;
                 return; // simulated loss (stream layer retransmits)
+            }
             if (relay_active) {
                 Bytes app{'W'};
                 put_u16(app, static_cast<std::uint16_t>(packet.size()));
@@ -862,6 +954,7 @@ void Session::Impl::run() {
                 if (plain.size() != 3u + len)
                     return;
                 Bytes data(plain.begin() + 3, plain.end());
+                datagrams_received_++;
                 if (cb.on_datagram)
                     cb.on_datagram(data);
                 return;
@@ -885,6 +978,7 @@ void Session::Impl::run() {
                 RecvState &recv = receivers[stream];
                 if (seq == recv.next_expected) {
                     Bytes data(plain.begin() + 12, plain.end());
+                    stream_bytes_received_ += data.size();
                     if (cb.on_stream_data)
                         cb.on_stream_data(stream, data);
                     ++recv.next_expected;
@@ -892,6 +986,7 @@ void Session::Impl::run() {
                         auto it = recv.buffered.find(recv.next_expected);
                         if (it == recv.buffered.end())
                             break;
+                        stream_bytes_received_ += it->second.size();
                         if (cb.on_stream_data)
                             cb.on_stream_data(stream, it->second);
                         recv.buffered.erase(it);
@@ -923,6 +1018,7 @@ void Session::Impl::run() {
                     if (!acked && seq >= ack_next && seq - ack_next < 64)
                         acked = (bitmap >> (seq - ack_next)) & 1u;
                     if (acked) {
+                        stream_queued_bytes_ -= it->second.payload_len;
                         if (it->second.attempts <= 1) {
                             const double sample = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                       now - it->second.first_sent)
@@ -991,6 +1087,10 @@ void Session::Impl::run() {
         std::optional<IceCandidate> remote_srflx;
         std::vector<std::string> pending_candidates;
         bool ever_connected = false;
+        bool broker_dead = false;
+        auto next_heartbeat =
+            started + std::chrono::seconds(cfg.relay_heartbeat_seconds > 0 ? cfg.relay_heartbeat_seconds : 10);
+        auto next_diag_snapshot = started;
         const auto connect_deadline = started + std::chrono::seconds(cfg.connect_timeout_seconds);
         const auto relay_at = started + std::chrono::seconds(cfg.relay_after_seconds);
         auto next_prediction = started;
@@ -1017,7 +1117,8 @@ void Session::Impl::run() {
                         if (cfg.sdk.relay_mode == RelayMode::WssRelay || relay_active) {
                             ice_dead = true;
                         } else {
-                            throw std::runtime_error("ICE failed to find a usable path");
+                            throw SessionFailure(SessionError::IceFailed,
+                                                     "ICE failed to find a usable path");
                         }
                     }
                 } else if (e.kind == 'C') {
@@ -1049,12 +1150,26 @@ void Session::Impl::run() {
                 }
             }
 
-            if (auto frame = channel->recv_frame(5)) {
+            if (!broker_dead) {
+                std::optional<Bytes> frame;
+                try {
+                    frame = channel->recv_frame(5);
+                } catch (...) {
+                    // A dead broker channel is only fatal before direct ICE
+                    // connects or while relaying over it; afterwards the
+                    // session lives on the ICE path alone.
+                    if (ever_connected && !relay_active)
+                        broker_dead = true;
+                    else
+                        throw;
+                }
+                if (frame) {
                 if (is_error(*frame)) {
                     if (ever_connected && !relay_active) {
                         // Direct ICE path no longer needs the broker; ignore its teardown.
                     } else if (error_message(*frame) == "PEER_LEFT" && relay_active) {
-                        throw std::runtime_error("Signaling peer left during relay");
+                        throw SessionFailure(SessionError::PeerLeft,
+                                             "Signaling peer left during relay");
                     } else {
                         throw std::runtime_error("Signaling broker closed room: " +
                                                  error_message(*frame));
@@ -1062,7 +1177,8 @@ void Session::Impl::run() {
                 } else {
                     auto plain = cipher.open(0, *frame);
                     if (!plain)
-                        throw std::runtime_error("Encrypted signaling authentication failed");
+                        throw SessionFailure(SessionError::ProtocolError,
+                                             "Encrypted signaling authentication failed");
                     WireReader reader(*plain);
                     const char kind = static_cast<char>(reader.u8());
                     if (kind == 'D') {
@@ -1120,9 +1236,13 @@ void Session::Impl::run() {
                             throw std::runtime_error("Invalid relay packet length");
                         reader.done();
                         handle_sealed1(packet);
+                    } else if (kind == 'H') {
+                        reader.done(); // relay heartbeat: broker activity only
                     } else {
-                        throw std::runtime_error("Unknown encrypted signaling message");
+                        throw SessionFailure(SessionError::ProtocolError,
+                                             "Unknown encrypted signaling message");
                     }
+                }
                 }
             }
 
@@ -1139,6 +1259,11 @@ void Session::Impl::run() {
                                                   sizeof(remote)) == 0) {
                     auto l = parse_candidate(local), r = parse_candidate(remote);
                     if (l && r) {
+                        {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            diag_.selected_local = local;
+                            diag_.selected_remote = remote;
+                        }
                         const std::string path =
                             (l->type == "relay" || r->type == "relay") ? "relay" : "direct";
                         if (relay_active) {
@@ -1163,7 +1288,30 @@ void Session::Impl::run() {
                 set_path("relay");
             }
             if (!ever_connected && now >= connect_deadline)
-                throw std::runtime_error("Session connect deadline elapsed");
+                throw SessionFailure(SessionError::ConnectTimeout, "Session connect deadline elapsed");
+
+            // Relay heartbeat keeps the broker's idle timeout at bay.
+            if (relay_active && cfg.relay_heartbeat_seconds > 0 && now >= next_heartbeat) {
+                send_app(Bytes{'H'});
+                next_heartbeat = now + std::chrono::seconds(cfg.relay_heartbeat_seconds);
+            }
+
+            // Periodic diagnostics snapshot (1s cadence).
+            if (agent && now >= next_diag_snapshot) {
+                next_diag_snapshot = now + std::chrono::seconds(1);
+                p2p_juice_ice_diagnostics_t snapshot{};
+                const bool have_snapshot =
+                    p2p_juice_get_ice_diagnostics(agent.get(), &snapshot) == 0;
+                std::lock_guard<std::mutex> lock(mutex);
+                diag_.ice_state = juice_state_to_string(juice_get_state(agent.get()));
+                diag_.rtt_ema_ms = has_rtt ? rtt_ema_ms : 0;
+                if (have_snapshot) {
+                    diag_.ice_candidate_pairs = snapshot.candidate_pairs;
+                    diag_.ice_failed_candidate_pairs = snapshot.failed_candidate_pairs;
+                    diag_.binding_requests_authenticated = snapshot.binding_requests_authenticated;
+                    diag_.check_responses_authenticated = snapshot.check_responses_authenticated;
+                }
+            }
 
             // Sequential same-socket probes (prediction scheduling).
             if (prediction_enabled && !probes_disabled && !end_sent && !active_probe &&
@@ -1198,6 +1346,10 @@ void Session::Impl::run() {
                 const bool complete =
                     remote_samples_complete && remote_samples.size() == remote_expected_samples;
                 const auto profile = complete ? classify_mappings(remote_samples) : NatProfile{};
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    diag_.nat_profile = to_string(profile.kind);
+                }
                 if (epoch.valid(epoch_token) && remote_srflx &&
                     remote_srflx->address == profile.ip) {
                     auto ports = predict_ports(profile, prediction_config, prediction_rng);
@@ -1240,6 +1392,7 @@ void Session::Impl::run() {
                         Bytes plain{1};
                         put_u16(plain, static_cast<std::uint16_t>(data.size()));
                         plain.insert(plain.end(), data.begin(), data.end());
+                        datagrams_sent_++;
                         transmit_plain(plain);
                     }
                     for (auto &[stream_id, data] : stream_app) {
@@ -1264,7 +1417,8 @@ void Session::Impl::run() {
                         put_u32(plain, seq);
                         put_u16(plain, static_cast<std::uint16_t>(chunk.size()));
                         plain.insert(plain.end(), chunk.begin(), chunk.end());
-                        send.unacked[seq] = Unacked{plain, sent_at, sent_at, 1};
+                        stream_bytes_sent_ += chunk.size();
+                        send.unacked[seq] = Unacked{plain, sent_at, sent_at, 1, chunk.size()};
                         transmit_plain(plain);
                     }
                     if (send.fin_requested && !send.fin_created && send.chunks.empty()) {
@@ -1286,6 +1440,7 @@ void Session::Impl::run() {
                         if (elapsed >= timeout) {
                             unacked.sent = sent_at;
                             ++unacked.attempts;
+                            retransmits_++;
                             transmit_plain(unacked.plain);
                         }
                     }
@@ -1297,9 +1452,12 @@ void Session::Impl::run() {
         is_connected = false;
         if (cb.on_state)
             cb.on_state("closed");
+    } catch (const SessionFailure &e) {
+        is_connected = false;
+        fail(e.code, e.what());
     } catch (const std::exception &e) {
         is_connected = false;
-        fail(e.what());
+        fail(SessionError::Internal, e.what());
     }
 }
 
