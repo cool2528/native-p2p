@@ -42,10 +42,12 @@ traversal, crypto, and transport policy lives in the core libraries.
   static libraries built with a CMake iOS toolchain for `arm64`/`x86_64`
   simulator slices. Callbacks (except the synchronous `confirmPairing`) are
   delivered on a caller-chosen `DispatchQueue` (main by default).
-- Source-level only in this repository checkout: the Swift wrapper has not
-  been compiled here (no macOS/Xcode host); build it on a Mac runner and run
-  the loopback pair from `docs/public-sdk-design.md` §11 equivalent on-device
-  (two local engines) before shipping.
+- Verified in GitHub Actions (`ios` job, macos-15): the core libraries build
+  for `iphoneos` arm64 against a pinned OpenSSL built with the `ios64-xcrun`
+  target, and `xcrun swiftc -typecheck -import-objc-header
+  include/nativep2p/nativep2p.h platform/ios/NativeP2P.swift` passes. The
+  resulting `libp2p_capi.a` is uploaded as the `nativep2p-ios-arm64`
+  artifact. On-device runtime validation is still pending.
 
 ## Sharing the core
 
