@@ -176,10 +176,11 @@ public final class NativeP2P {
         guard let engine else { return "{}" }
         let needed = np2p_diagnostics_json(engine, nil, 0)
         guard needed > 0 else { return "{}" }
-        var buffer = [CChar](repeating: 0, count: needed + 1)
+        var buffer = [CChar](repeating: 0, count: Int(needed) + 1)
         let written = np2p_diagnostics_json(engine, &buffer, buffer.count)
         guard written > 0 else { return "{}" }
-        return String(bytes: buffer[..<written].map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? "{}"
+        let count = Int(written)
+        return String(bytes: buffer[..<count].map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? "{}"
     }
 
     @discardableResult
