@@ -98,7 +98,7 @@ jobs:
         shell: bash
     steps:
       - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e96cf38b85af677262 # v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Install Android NDK r27
@@ -159,7 +159,7 @@ jobs:
         shell: bash
     steps:
       - name: Checkout source
-        uses: actions/checkout@11d5960a326750d5838078e96cf38b85af677262 # v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
       - name: Build pinned static OpenSSL for iOS
