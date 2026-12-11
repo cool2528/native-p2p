@@ -79,6 +79,11 @@ struct BrokerConfig {
     // relay sessions must send application traffic (e.g. Session heartbeats)
     // more often than this.
     int idle_timeout_ms = 60000;
+    // Global outbound queue budget across all clients (0 = use the built-in
+    // defaults below). Per-client limits stay fixed; raise these only with
+    // enough memory headroom for queued relay traffic at your client scale.
+    std::size_t global_queue_frames = 512;
+    std::size_t global_queue_bytes = 1024U * 1024U;
     int run_seconds = 60;
     std::size_t max_clients = 1024;
 };

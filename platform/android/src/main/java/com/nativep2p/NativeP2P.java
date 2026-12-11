@@ -9,6 +9,8 @@ public final class NativeP2P implements AutoCloseable {
         void onStreamEof(int streamId);
         void onPath(String path);
         void onError(String error);
+        /** Structured error twin of onError; default forwards to onError. */
+        default void onErrorCode(int code, String error) { onError(error); }
         boolean confirmPairing(String sas);
     }
 
@@ -23,6 +25,9 @@ public final class NativeP2P implements AutoCloseable {
         public String identitySeedHex;
         public String peerIdentityHex;
         public String signalToken;
+        public String signalCaFile;
+        public String signalServerName;
+        public String httpsProxy;
         public String turnHost;
         public int turnPort = 3478;
         public String turnUsername;
@@ -44,7 +49,8 @@ public final class NativeP2P implements AutoCloseable {
         handle = nativeCreate(config.preset, config.signalHost, config.signalPort, config.signalPlain,
                 config.room, config.offer, config.pskHex, config.identitySeedHex, config.peerIdentityHex,
                 config.signalToken, config.turnHost, config.turnPort, config.turnUsername,
-                config.turnPassword, config.lanTarget, config.connectTimeoutSeconds, listener);
+                config.turnPassword, config.lanTarget, config.connectTimeoutSeconds,
+                config.signalCaFile, config.signalServerName, config.httpsProxy, listener);
         if (handle == 0) throw new IllegalStateException("NativeP2P create failed: " + nativeLastError());
     }
 
@@ -97,7 +103,7 @@ public final class NativeP2P implements AutoCloseable {
             boolean signalPlain, String room, boolean offer, String pskHex, String identitySeedHex,
             String peerIdentityHex, String signalToken, String turnHost, int turnPort,
             String turnUsername, String turnPassword, String lanTarget, int timeoutSeconds,
-            Object listener);
+            String signalCaFile, String signalServerName, String httpsProxy, Object listener);
     private static native int nativeStart(long handle);
     private static native int nativeRestart(long handle);
     private static native String nativeDiagnosticsJson(long handle);

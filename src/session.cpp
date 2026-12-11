@@ -155,7 +155,8 @@ struct Rendezvous {
 
 class BrokerRendezvous final : public Rendezvous {
   public:
-    BrokerRendezvous(const SessionConfig &cfg, const std::string &token) {
+    BrokerRendezvous(const SessionConfig &cfg, const std::string &token,
+                     const std::atomic<bool> *stopping = nullptr) {
         SignalChannel::Config sc;
         sc.host = cfg.signal_host;
         sc.port = cfg.signal_port;
@@ -169,8 +170,10 @@ class BrokerRendezvous final : public Rendezvous {
         channel_->send(make_hello(cfg.room, role, token));
         const auto deadline = Clock::now() + std::chrono::seconds(cfg.connect_timeout_seconds);
         for (;;) {
+            if (stopping && stopping->load())
+                throw std::runtime_error("Session stopped");
             if (Clock::now() >= deadline)
-                throw std::runtime_error("Signaling READY timed out");
+                throw SessionFailure(SessionError::ConnectTimeout, "Signaling READY timed out");
             auto frame = channel_->receive(100);
             if (!frame)
                 continue;
@@ -281,6 +284,9 @@ Socket udp_bind(const std::string &bind_ip, std::uint16_t port) {
     sock.fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock.fd == kInvalidSocket)
         return kInvalidSocket;
+    const int broadcast = 1;
+    (void)::setsockopt(sock.fd, SOL_SOCKET, SO_BROADCAST, reinterpret_cast<const char *>(&broadcast),
+                         sizeof(broadcast));
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -301,7 +307,9 @@ std::uint16_t sock_local_port(Socket fd) {
 }
 
 // Offer listens; answer discovers via directed/broadcast UDP queries.
-std::unique_ptr<Rendezvous> make_lan_rendezvous(const SessionConfig &cfg) {
+std::unique_ptr<Rendezvous> make_lan_rendezvous(const SessionConfig &cfg,
+                                                const std::atomic<bool> *stopping = nullptr) {
+    auto stopped = [&] { return stopping && stopping->load(); };
     socket_runtime();
     const Bytes hash = room_hash16(cfg.room);
     const bool loopback_target = cfg.lan_discovery_target == "127.0.0.1";
@@ -325,7 +333,7 @@ std::unique_ptr<Rendezvous> make_lan_rendezvous(const SessionConfig &cfg) {
             throw std::runtime_error("LAN listener bind failed");
         set_nonblocking(listener.fd);
         const std::uint16_t tcp_port = sock_local_port(listener.fd);
-        while (Clock::now() < deadline) {
+        while (Clock::now() < deadline && !stopped()) {
             // Answer any matching query, meanwhile watch for the TCP connect.
             if (poll_wait(udp.fd, true, 20)) {
                 std::array<std::uint8_t, 256> buffer{};
@@ -360,7 +368,7 @@ std::unique_ptr<Rendezvous> make_lan_rendezvous(const SessionConfig &cfg) {
         throw std::runtime_error("LAN discovery target resolution failed");
     const std::uint16_t my_udp_port = sock_local_port(udp.fd);
     const auto query = lan_packet('Q', hash, my_udp_port);
-    while (Clock::now() < deadline) {
+    while (Clock::now() < deadline && !stopped()) {
         ::sendto(udp.fd, reinterpret_cast<const char *>(query.data()),
                  static_cast<int>(query.size()), 0,
                  reinterpret_cast<const sockaddr *>(&target), target_len);
@@ -540,6 +548,12 @@ struct Session::Impl {
     IdentityKeys identity{};
     bool has_identity = false;
 
+    ~Impl() {
+        OPENSSL_cleanse(cfg.psk.data(), cfg.psk.size());
+        OPENSSL_cleanse(cfg.identity_seed.data(), cfg.identity_seed.size());
+        OPENSSL_cleanse(identity.seed.data(), identity.seed.size());
+    }
+
     mutable std::mutex mutex;
     std::deque<Bytes> datagrams;
     std::deque<std::pair<std::uint32_t, Bytes>> stream_pending;
@@ -552,6 +566,7 @@ struct Session::Impl {
     std::atomic<std::uint64_t> stream_bytes_received_{0};
     std::atomic<std::uint64_t> retransmits_{0};
     std::atomic<std::uint64_t> dropped_outbound_{0};
+    std::atomic<std::uint64_t> relay_bytes_{0};
     std::atomic<std::size_t> stream_queued_bytes_{0};
 
     void set_path(const std::string &value) {
@@ -628,11 +643,18 @@ void Session::restart() {
     stop();
     impl_->stopping = false;
     impl_->is_connected = false;
-    impl_->stream_queued_bytes_ = 0;
+    impl_->relay_bytes_ = 0;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         impl_->path.clear();
         impl_->diag_ = SessionDiagnostics{};
+        // In-flight (sent but unacked) stream chunks are lost across restart;
+        // recount only bytes still queued in stream_pending so later ACK
+        // decrements cannot underflow the backpressure counter.
+        std::size_t queued = 0;
+        for (const auto &pending : impl_->stream_pending)
+            queued += pending.second.size();
+        impl_->stream_queued_bytes_ = queued;
     }
     impl_->worker = std::thread([this] { impl_->run(); });
 }
@@ -650,6 +672,7 @@ SessionDiagnostics Session::diagnostics() const {
     out.stream_bytes_received = impl_->stream_bytes_received_.load();
     out.retransmits = impl_->retransmits_.load();
     out.dropped_outbound = impl_->dropped_outbound_.load();
+    out.relay_bytes_transmitted = impl_->relay_bytes_.load();
     return out;
 }
 
@@ -712,11 +735,11 @@ void Session::Impl::run() {
         std::unique_ptr<Rendezvous> channel;
         try {
             if (cfg.sdk.signaling_mode == SignalingMode::LanDiscovery) {
-                channel = make_lan_rendezvous(cfg);
+                channel = make_lan_rendezvous(cfg, &stopping);
             } else {
                 const std::string token = cfg.signal_token_provider ? cfg.signal_token_provider()
                                                                     : cfg.signal_token;
-                channel = std::make_unique<BrokerRendezvous>(cfg, token);
+                channel = std::make_unique<BrokerRendezvous>(cfg, token, &stopping);
             }
         } catch (const SessionFailure &) {
             throw;
@@ -765,7 +788,7 @@ void Session::Impl::run() {
             channel->send_frame(make_auth_hello(cfg.psk, cfg.room, cfg.offer, local_nonce));
             std::optional<Bytes> packet;
             const auto deadline = Clock::now() + std::chrono::seconds(cfg.connect_timeout_seconds);
-            while (Clock::now() < deadline && !packet)
+            while (Clock::now() < deadline && !packet && !stopping.load())
                 packet = channel->recv_frame(100);
             if (!packet)
                 throw SessionFailure(SessionError::ConnectTimeout, "Peer authentication timed out");
@@ -778,8 +801,8 @@ void Session::Impl::run() {
         SessionCipher cipher(session_key, cfg.offer ? local_nonce : peer_nonce,
                              cfg.offer ? peer_nonce : local_nonce, cfg.room, cfg.offer);
         OPENSSL_cleanse(session_key.data(), session_key.size());
-        if (cfg.sdk.identity_mode == IdentityMode::PskShared)
-            OPENSSL_cleanse(cfg.psk.data(), cfg.psk.size());
+        // NOTE: cfg.psk (the Impl-owned copy) must survive run() so that
+        // restart() can re-derive; it is cleansed only in ~Impl below.
 
         // --- ICE setup ---
         Inbox inbox;
@@ -800,7 +823,10 @@ void Session::Impl::run() {
 
         TurnCredentials turn_creds;
         juice_turn_server_t turn{};
-        const bool want_turn = cfg.sdk.relay_mode != RelayMode::Off;
+        // WssRelay relays over the signaling channel itself; no TURN needed.
+        const bool want_turn = cfg.sdk.relay_mode == RelayMode::ManagedTurn ||
+                               cfg.sdk.relay_mode == RelayMode::SelfHostedTurn ||
+                               cfg.sdk.relay_mode == RelayMode::RelayRequired;
         if (want_turn) {
             if (!cfg.sdk.turn_credential_provider)
                 throw std::runtime_error("Relay mode requires TURN credentials");
@@ -919,6 +945,12 @@ void Session::Impl::run() {
                 return; // simulated loss (stream layer retransmits)
             }
             if (relay_active) {
+                const std::uint64_t limit = cfg.sdk.max_relay_bytes;
+                const std::uint64_t before = relay_bytes_.load();
+                if (limit != 0 && before + packet.size() > limit)
+                    throw SessionFailure(SessionError::ProtocolError,
+                                         "relay byte budget exceeded (max_relay_bytes)");
+                relay_bytes_ += packet.size();
                 Bytes app{'W'};
                 put_u16(app, static_cast<std::uint16_t>(packet.size()));
                 app.insert(app.end(), packet.begin(), packet.end());
@@ -1018,7 +1050,9 @@ void Session::Impl::run() {
                     if (!acked && seq >= ack_next && seq - ack_next < 64)
                         acked = (bitmap >> (seq - ack_next)) & 1u;
                     if (acked) {
-                        stream_queued_bytes_ -= it->second.payload_len;
+                        const std::size_t current = stream_queued_bytes_.load();
+                        stream_queued_bytes_ =
+                            current >= it->second.payload_len ? current - it->second.payload_len : 0;
                         if (it->second.attempts <= 1) {
                             const double sample = std::chrono::duration_cast<std::chrono::milliseconds>(
                                                       now - it->second.first_sent)
@@ -1235,6 +1269,7 @@ void Session::Impl::run() {
                         if (packet.size() != len)
                             throw std::runtime_error("Invalid relay packet length");
                         reader.done();
+                        relay_bytes_ += packet.size();
                         handle_sealed1(packet);
                     } else if (kind == 'H') {
                         reader.done(); // relay heartbeat: broker activity only
@@ -1454,10 +1489,12 @@ void Session::Impl::run() {
             cb.on_state("closed");
     } catch (const SessionFailure &e) {
         is_connected = false;
-        fail(e.code, e.what());
+        if (!stopping.load())
+            fail(e.code, e.what());
     } catch (const std::exception &e) {
         is_connected = false;
-        fail(SessionError::Internal, e.what());
+        if (!stopping.load())
+            fail(SessionError::Internal, e.what());
     }
 }
 

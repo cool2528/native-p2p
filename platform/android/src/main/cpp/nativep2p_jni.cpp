@@ -18,6 +18,7 @@ struct ListenerCtx {
     jmethodID on_stream_eof = nullptr;
     jmethodID on_path = nullptr;
     jmethodID on_error = nullptr;
+    jmethodID on_error_code = nullptr; // optional (fallback: on_error)
     jmethodID confirm_pairing = nullptr;
     bool initialized = false;
 };
@@ -63,6 +64,9 @@ bool ensure_methods(JNIEnv *env, ListenerCtx *ctx) {
         ctx->on_stream_eof = env->GetMethodID(cls, "onStreamEof", "(I)V");
         ctx->on_path = env->GetMethodID(cls, "onPath", "(Ljava/lang/String;)V");
         ctx->on_error = env->GetMethodID(cls, "onError", "(Ljava/lang/String;)V");
+        ctx->on_error_code = env->GetMethodID(cls, "onErrorCode", "(ILjava/lang/String;)V");
+        if (env->ExceptionCheck())
+            env->ExceptionClear(); // optional: older listeners fall back to onError
         ctx->confirm_pairing = env->GetMethodID(cls, "confirmPairing", "(Ljava/lang/String;)Z");
         ctx->initialized = ctx->on_state && ctx->on_datagram && ctx->on_stream_data && ctx->on_stream_eof &&
                            ctx->on_path && ctx->on_error && ctx->confirm_pairing;
@@ -138,13 +142,17 @@ void jni_on_path(void *user, const char *path) {
         guard.env->ExceptionClear();
 }
 
-void jni_on_error(void *user, const char *error) {
+void jni_on_error_code(void *user, int code, const char *error) {
     auto *ctx = static_cast<ListenerCtx *>(user);
     EnvGuard guard(ctx->vm);
     if (!guard.env || !ensure_methods(guard.env, ctx))
         return;
     jstring text = guard.env->NewStringUTF(error);
-    guard.env->CallVoidMethod(ctx->listener, ctx->on_error, text);
+    if (ctx->on_error_code) {
+        guard.env->CallVoidMethod(ctx->listener, ctx->on_error_code, static_cast<jint>(code), text);
+    } else if (ctx->on_error) {
+        guard.env->CallVoidMethod(ctx->listener, ctx->on_error, text);
+    }
     guard.env->DeleteLocalRef(text);
     if (guard.env->ExceptionCheck())
         guard.env->ExceptionClear();
@@ -192,11 +200,12 @@ JNIEXPORT jlong JNICALL Java_com_nativep2p_NativeP2P_nativeCreate(
     jstring room, jboolean offer, jstring psk_hex, jstring identity_seed_hex,
     jstring peer_identity_hex, jstring signal_token, jstring turn_host, jint turn_port,
     jstring turn_username, jstring turn_password, jstring lan_target, jint timeout_seconds,
-    jobject listener) {
+    jstring signal_ca_file, jstring signal_server_name, jstring https_proxy, jobject listener) {
     UtfString preset_s(env, preset), host_s(env, signal_host), room_s(env, room);
     UtfString psk_s(env, psk_hex), seed_s(env, identity_seed_hex), peer_s(env, peer_identity_hex);
     UtfString token_s(env, signal_token), turn_s(env, turn_host), tuser_s(env, turn_username);
     UtfString tpass_s(env, turn_password), lan_s(env, lan_target);
+    UtfString ca_s(env, signal_ca_file), server_name_s(env, signal_server_name), proxy_s(env, https_proxy);
     auto *ctx = new ListenerCtx();
     JavaVM *vm = nullptr;
     env->GetJavaVM(&vm);
@@ -223,12 +232,16 @@ JNIEXPORT jlong JNICALL Java_com_nativep2p_NativeP2P_nativeCreate(
     cfg.turn_password = tpass_s.text;
     cfg.lan_discovery_target = lan_s.text;
     cfg.connect_timeout_seconds = timeout_seconds;
+    cfg.signal_ca_file = ca_s.text;
+    cfg.signal_server_name = server_name_s.text;
+    cfg.https_proxy = proxy_s.text;
     cfg.on_state = &jni_on_state;
     cfg.on_datagram = &jni_on_datagram;
     cfg.on_stream_data = &jni_on_stream_data;
     cfg.on_stream_eof = &jni_on_stream_eof;
     cfg.on_path = &jni_on_path;
-    cfg.on_error = &jni_on_error;
+    cfg.on_error = nullptr; // structured callback only (falls back to onError in Java)
+    cfg.on_error_code = &jni_on_error_code;
     cfg.confirm_pairing = &jni_confirm_pairing;
     cfg.user = ctx;
     auto *holder = new Holder();

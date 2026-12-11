@@ -446,6 +446,114 @@ int run_session_tests() {
         check(frame && is_error(*frame), "idle client was not dropped by broker");
     }
 
+    // --- Case 9: PSK restart against a brand-new peer (zero-key regression) ---
+    // If restart() reused a cleansed (all-zero) PSK, this handshake would
+    // fail AuthFailed instead of connecting with the real key.
+    {
+        Recorder offer_rec, answer1_rec, answer2_rec;
+        SessionCallbacks offer_cb, answer_cb;
+        offer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.datagrams.push_back(data);
+        };
+        answer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(answer1_rec.mutex);
+            answer1_rec.datagrams.push_back(data);
+        };
+        Session offer{broker_config("sess-psk-restart", true, broker_port), offer_cb};
+        auto answer1 = std::make_unique<Session>(
+            broker_config("sess-psk-restart", false, broker_port), answer_cb);
+        offer.start();
+        answer1->start();
+        check(wait_until([&] { return offer.connected() && answer1->connected(); }, 15),
+              "case9 initial connect failed");
+        check(offer.send_datagram(Bytes{'o', 'n', 'e'}), "case9 first send rejected");
+        check(wait_until([&] { return answer1_rec.datagram_count() == 1; }, 10),
+              "case9 first datagram missing");
+        answer1->stop();
+        answer1.reset();
+        offer.restart();
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        SessionCallbacks answer2_cb;
+        answer2_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(answer2_rec.mutex);
+            answer2_rec.datagrams.push_back(data);
+        };
+        Session answer2{broker_config("sess-psk-restart", false, broker_port), answer2_cb};
+        answer2.start();
+        check(wait_until([&] { return offer.connected() && answer2.connected(); }, 15),
+              "case9 reconnect after restart failed (PSK lost?)");
+        check(offer.send_datagram(Bytes{'t', 'w', 'o'}), "case9 second send rejected");
+        check(wait_until([&] { return answer2_rec.datagram_count() == 1; }, 10),
+              "case9 datagram after restart missing");
+        offer.stop();
+        answer2.stop();
+    }
+
+    // --- Case 10: relay byte budget is enforced in WssRelay mode ---
+    {
+        Recorder rec;
+        std::atomic<int> code{-1};
+        SessionCallbacks offer_cb;
+        offer_cb.on_error_code = [&](SessionError c, const std::string &message) {
+            code = static_cast<int>(c);
+            std::lock_guard<std::mutex> lock(rec.mutex);
+            rec.error = message;
+        };
+        auto offer_cfg = broker_config("sess-relaybudget", true, broker_port);
+        offer_cfg.sdk.relay_mode = RelayMode::WssRelay;
+        offer_cfg.sdk.max_relay_bytes = 1;
+        offer_cfg.relay_after_seconds = 0;
+        Session offer{offer_cfg, offer_cb};
+        auto answer_cfg = broker_config("sess-relaybudget", false, broker_port);
+        // Unroutable bind: ICE can never connect, so the offer must fall back
+        // to signaling relay (deterministic, unlike a loopback ICE race).
+        answer_cfg.bind_address = "192.0.2.1";
+        Session answer{answer_cfg, SessionCallbacks{}};
+        check(offer.send_datagram(Bytes{'x'}), "case10 queued send rejected");
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return code.load() == static_cast<int>(SessionError::ProtocolError); },
+                         15),
+              "relay budget did not stop the session");
+        {
+            std::lock_guard<std::mutex> lock(rec.mutex);
+            check(rec.error.find("relay byte budget") != std::string::npos,
+                  "relay budget error message mismatch");
+        }
+        offer.stop();
+        answer.stop();
+    }
+
+    // --- Case 11: LAN broadcast discovery (default target, no directed IP) ---
+    {
+        Recorder offer_rec;
+        SessionCallbacks offer_cb;
+        offer_cb.on_datagram = [&](const Bytes &data) {
+            std::lock_guard<std::mutex> lock(offer_rec.mutex);
+            offer_rec.datagrams.push_back(data);
+        };
+        auto lan_cfg = [&](bool is_offer) {
+            auto cfg = broker_config("sess-lan-bcast", is_offer, broker_port);
+            cfg.sdk = sdk_preset(SdkPreset::LanOnly);
+            cfg.connect_timeout_seconds = 20;
+            for (std::size_t i = 0; i < cfg.psk.size(); ++i)
+                cfg.psk[i] = static_cast<std::uint8_t>(i * 3 + 5);
+            return cfg;
+        };
+        Session offer{lan_cfg(true), offer_cb};
+        Session answer{lan_cfg(false), SessionCallbacks{}};
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return offer.connected() && answer.connected(); }, 20),
+              "LAN broadcast sessions did not connect");
+        check(answer.send_datagram(Bytes{'b', 'c'}), "LAN broadcast send rejected");
+        check(wait_until([&] { return offer_rec.datagram_count() == 1; }, 10),
+              "LAN broadcast datagram missing");
+        offer.stop();
+        answer.stop();
+    }
+
     std::cout << "{\"suite\":\"session_engine\",\"status\":\"PASS\",\"checks\":" << checks << "}"
               << std::endl;
     return 0;

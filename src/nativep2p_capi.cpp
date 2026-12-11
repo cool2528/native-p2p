@@ -145,11 +145,24 @@ int np2p_diagnostics_json(np2p_engine_t *engine, char *buffer, size_t capacity) 
         return fail_with("engine is null"), -1;
     const auto d = engine->session->diagnostics();
     auto esc = [](const std::string &text) {
+        static constexpr char hexdigits[] = "0123456789abcdef";
         std::string out;
-        for (const char c : text) {
-            if (c == '"' || c == '\\')
-                out.push_back('\\');
-            out.push_back(c);
+        for (const unsigned char c : text) {
+            switch (c) {
+            case '"': out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    out += "\\u00";
+                    out.push_back(hexdigits[c >> 4]);
+                    out.push_back(hexdigits[c & 15]);
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+            }
         }
         return out;
     };
@@ -164,6 +177,7 @@ int np2p_diagnostics_json(np2p_engine_t *engine, char *buffer, size_t capacity) 
         ",\"stream_bytes_received\":" + std::to_string(d.stream_bytes_received) +
         ",\"retransmits\":" + std::to_string(d.retransmits) +
         ",\"dropped_outbound\":" + std::to_string(d.dropped_outbound) +
+        ",\"relay_bytes_transmitted\":" + std::to_string(d.relay_bytes_transmitted) +
         ",\"rtt_ema_ms\":" + std::to_string(d.rtt_ema_ms) +
         ",\"ice_candidate_pairs\":" + std::to_string(d.ice_candidate_pairs) +
         ",\"ice_failed_candidate_pairs\":" + std::to_string(d.ice_failed_candidate_pairs) +

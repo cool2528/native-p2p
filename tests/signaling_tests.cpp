@@ -130,6 +130,14 @@ int run_signaling_tests() {
         invalid([&] { (void)p2p::run_broker(config); });
         config.run_seconds = 60; config.token.assign(1025, 'x');
         invalid([&] { (void)p2p::run_broker(config); });
+        config.token.assign(4, 'x'); config.idle_timeout_ms = -1;
+        invalid([&] { (void)p2p::run_broker(config); });
+        config.idle_timeout_ms = 60000; config.global_queue_frames = 0;
+        invalid([&] { (void)p2p::run_broker(config); });
+        config.global_queue_frames = 512; config.global_queue_bytes = 0;
+        invalid([&] { (void)p2p::run_broker(config); });
+        config.global_queue_bytes = 1073741825;
+        invalid([&] { (void)p2p::run_broker(config); });
     });
     test("frame maximum constant", [] {
         check(p2p::signal_max_frame_size == 65536, "frame maximum must be exactly 64 KiB");

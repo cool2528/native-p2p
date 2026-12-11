@@ -34,6 +34,7 @@ void usage() {
         "                  [--seconds 1..86400] [--token-env VARIABLE]\n"
         "                  [--token-secret-env VARIABLE] [--max-clients 1..100000]\n"
         "                  [--idle-timeout-seconds 0..3600] (0 disables)\n"
+        "                  [--global-queue-frames N] [--global-queue-bytes N]\n"
         "Defaults: --bind 127.0.0.1 --port 39001 --seconds 60\n"
         "          --token-env P2P_SIGNAL_TOKEN, TLS enabled\n"
         "--plain permits only 127.0.0.1, ::1 or localhost.\n"
@@ -60,7 +61,8 @@ int main(int argc, char** argv) {
             if (option != "--bind" && option != "--port" && option != "--cert" &&
                 option != "--key" && option != "--seconds" && option != "--token-env" &&
                 option != "--token-secret-env" && option != "--max-clients" &&
-                option != "--idle-timeout-seconds")
+                option != "--idle-timeout-seconds" && option != "--global-queue-frames" &&
+                option != "--global-queue-bytes")
                 throw std::invalid_argument("Unknown broker option (use --help)");
             if (++index == argc) throw std::invalid_argument("Missing broker option value");
             const std::string_view value(argv[index]);
@@ -80,6 +82,8 @@ int main(int argc, char** argv) {
             }
             else if (option == "--max-clients") config.max_clients = static_cast<std::size_t>(integer(value, 1, 100000));
             else if (option == "--idle-timeout-seconds") config.idle_timeout_ms = integer(value, 0, 3600) * 1000;
+            else if (option == "--global-queue-frames") config.global_queue_frames = static_cast<std::size_t>(integer(value, 1, 10000000));
+            else if (option == "--global-queue-bytes") config.global_queue_bytes = static_cast<std::size_t>(integer(value, 1, 1073741824));
         }
         if (config.plain && (!config.cert_file.empty() || !config.key_file.empty()))
             throw std::invalid_argument("Use certificate/key options only with TLS");

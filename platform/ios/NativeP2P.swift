@@ -27,6 +27,9 @@ public struct NativeP2PConfig {
     public var identitySeedHex: String?
     public var peerIdentityHex: String?
     public var signalToken: String?
+    public var signalCaFile: String?
+    public var signalServerName: String?
+    public var httpsProxy: String?
     public var turnHost: String?
     public var turnPort: UInt16 = 3478
     public var turnUsername: String?
@@ -55,7 +58,7 @@ public final class NativeP2P {
     private let box: ListenerBox
 
     public init(config: NativeP2PConfig, listener: NativeP2PListener,
-                callbackQueue: DispatchQueue = .main) {
+                callbackQueue: DispatchQueue = .main) throws {
         let box = ListenerBox(listener: listener, queue: callbackQueue)
         self.box = box
         var cConfig = np2p_config_t()
@@ -118,6 +121,9 @@ public final class NativeP2P {
                                         withOptionalCString(config.turnUsername) { turnUser in
                                             withOptionalCString(config.turnPassword) { turnPass in
                                                 withOptionalCString(config.lanTarget) { lan in
+                                                withOptionalCString(config.signalCaFile) { ca in
+                                                withOptionalCString(config.signalServerName) { serverName in
+                                                withOptionalCString(config.httpsProxy) { proxy in
                                                     cConfig.preset = preset
                                                     cConfig.signal_host = host
                                                     cConfig.room = room
@@ -129,8 +135,11 @@ public final class NativeP2P {
                                                     cConfig.turn_username = turnUser
                                                     cConfig.turn_password = turnPass
                                                     cConfig.lan_discovery_target = lan
+                                                    cConfig.signal_ca_file = ca
+                                                    cConfig.signal_server_name = serverName
+                                                    cConfig.https_proxy = proxy
                                                     return np2p_engine_create(&cConfig)
-                                                }
+                                                } } }
                                             }
                                         }
                                     }
@@ -143,7 +152,9 @@ public final class NativeP2P {
         }
         if engine == nil {
             Unmanaged.passUnretained(box).release()
-            preconditionFailure("np2p_engine_create failed: \(String(cString: np2p_last_error()))")
+            throw NSError(domain: "NativeP2P", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: String(cString: np2p_last_error()),
+            ])
         }
     }
 
@@ -154,9 +165,11 @@ public final class NativeP2P {
         }
     }
 
-    public func start() {
+    public func start() throws {
         guard let engine, np2p_engine_start(engine) == 0 else {
-            preconditionFailure("np2p_engine_start failed: \(String(cString: np2p_last_error()))")
+            throw NSError(domain: "NativeP2P", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: String(cString: np2p_last_error()),
+            ])
         }
     }
 
@@ -165,9 +178,11 @@ public final class NativeP2P {
     }
 
     /// Re-pair the transport on the same rendezvous (fresh ICE credentials).
-    public func restart() {
+    public func restart() throws {
         guard let engine, np2p_engine_restart(engine) == 0 else {
-            preconditionFailure("np2p_engine_restart failed: \(String(cString: np2p_last_error()))")
+            throw NSError(domain: "NativeP2P", code: 3, userInfo: [
+                NSLocalizedDescriptionKey: String(cString: np2p_last_error()),
+            ])
         }
     }
 

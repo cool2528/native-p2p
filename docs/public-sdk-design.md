@@ -63,7 +63,7 @@ NativeP2P 核心库 (C++17)
 
 - **传输**：TLS 443 长度帧为主，客户端支持 HTTP CONNECT 代理（`SignalChannel` 的 `https_proxy`），可穿企业代理出网；WebSocket 帧传输未做（443 CONNECT+T TLS 与 WSS 的出网等价性已够用，App 浏览器环境才需要 WSS）。应用层语义不变（HELLO 房间/角色、READY/ERROR、不透明密文转发），broker 仍看不到应用内容。
 - **实现（已落地）**：broker 已由 `select` 换成 `poll/WSAPoll` 就绪驱动泵（就绪集定向 pump + 200ms 超时扫描全量），上限放宽到 100000 客户端/4096 房间，复用其有界队列/限额设计（帧数、字节、写超时、部分帧 5s 死线）。先单机一台 VPS（信令流量每会话仅几十 KB，单机可扛数千并发会话），量大后再做多区域 + 共享房间注册表（Redis）；云厂商负载均衡/anycast 后房间一致性是主要难点，不要第一天就做全局联邦。
-- **鉴权（已落地）**：短时 HMAC token（`make_signed_token`：`<expiry>.<hex HMAC(room|role|expiry)>`，broker 以 `--token-secret-env` 校验并核对房间/角色/过期），或旧共享 token 二选一；另有 per-IP HELLO 失败限流（60s 内 20 次后 RATE_LIMITED）。根密钥只在运营者服务器，SDK 不内置共享 token；重复加入踢旧仍未做（房间生成期满才接受新一代）。
+- **鉴权（已落地）**：短时 HMAC token（`make_signed_token`：`<expiry>.<hex HMAC(room|role|expiry)>`，broker 以 `--token-secret-env` 校验并核对房间/角色/过期），或旧共享 token 二选一；另有 per-IP HELLO 失败限流（60s 内 20 次后 RATE_LIMITED）。根密钥只在运营者服务器，SDK 不内置共享 token；同房间同角色的新 HELLO 会踢掉旧连接并新建房间代次（支撑 restart 与移动端重连）。
 - **滥用防护**：IP 维度建连/HELLO 速率限制、每 IP/token 并发房间上限、帧限流、房间码熵 ≥128bit（防猜房蹭流量）、TURN 凭据按用户/IP 配额与有效期、日志最小化（不记 token/凭据/载荷）。
 
 ## 5. TURN 中继策略（控成本的关键）
@@ -99,7 +99,7 @@ NativeP2P 核心库 (C++17)
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 引擎抽库（`p2p_session`）+ C ABI v1（datagram）、双栈默认、STUN 池解析、统一诊断事件 | ✅ 已落地（STUN 池健康评分未做，轮换靠了解析顺序+多提供商） |
-| 1 | 公众信令网关（poll 化 + 短时 token + 限流；WSS 以 TLS+CONNECT 替代）+ TURN 短时凭据签发（`fetch_turn_credentials` + issuer 参考实现） | ✅ 已落地（WSS 帧传输、重复加入踢旧、多区域注册表未做） |
+| 1 | 公众信令网关（poll 化 + 短时 token + 限流；WSS 以 TLS+CONNECT 替代）+ TURN 短时凭据签发（`fetch_turn_credentials` + issuer 参考实现） | ✅ 已落地（WSS 帧传输、多区域注册表未做） |
 | 2 | LAN UDP 发现、IPv6 双栈收集、NAT-PMP/UPnP 映射（合成 host 候选，无需 fork）、网络变化以新建 Session 重配对；Android JNI/Java + iOS Swift 绑定 | ✅ 源码落地（Android TU/Java 本地验证；`.so` 全量构建需 OpenSSL-Android，iOS 需 Mac/Xcode，见 §12） |
 | 3 | 公司网兜底：TLS 信令中继（443+CONNECT 代理，复用加密记录格式）；ICE-TCP passive/SO fork | 🔶 中继已落地；ICE-TCP fork 未做（上游无监听被动模式，属独立 fork 工程） |
 | 4 | 可靠 Stream（分片/SACK/自适应重传，简单拥塞窗口）+ 协议 v2 身份（X25519+Ed25519+SAS）与 PFS | ✅ 已落地（完整拥塞控制/BBR 未做，窗口+ pacing 为简化模型） |

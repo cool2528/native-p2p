@@ -59,8 +59,7 @@ constexpr auto kWriteTimeout = Millis(5000);
 constexpr auto kCloseTimeout = Millis(250);
 constexpr std::size_t kFrameQueueLimit = 128; // strict less-than limits
 constexpr std::size_t kByteQueueLimit = 256U * 1024U;
-constexpr std::size_t kGlobalFrameLimit = 512;
-constexpr std::size_t kGlobalByteLimit = 1024U * 1024U;
+constexpr std::size_t kHelloFailureTableLimit = 100000;
 constexpr std::size_t kRoomLimit = 4096;
 constexpr std::size_t kClientLimit = 100000; // poll-based pump; bounded by BrokerConfig
 constexpr std::size_t kHelloFailureLimit = 20;
@@ -105,14 +104,6 @@ struct OwnedSocket {
     Socket release() noexcept { const auto result = fd; fd = kInvalidSocket; return result; }
 };
 
-bool selectable(Socket fd) noexcept {
-#ifdef _WIN32
-    return fd != kInvalidSocket;
-#else
-    return fd >= 0 && fd < FD_SETSIZE;
-#endif
-}
-
 void configure_socket(Socket fd) {
 #ifdef _WIN32
     u_long value = 1;
@@ -123,7 +114,6 @@ void configure_socket(Socket fd) {
     if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) != 0)
         throw std::runtime_error("Setting nonblocking socket failed");
 #endif
-    if (!selectable(fd)) throw std::runtime_error("Socket exceeds select descriptor limit");
 #ifdef __APPLE__
     // Configure every native socket, including accepted sockets; do not rely on
     // listener option inheritance or change the process-wide SIGPIPE handler.
@@ -239,25 +229,21 @@ bool numeric_address(const std::string& host) noexcept {
 }
 
 bool wait_socket(Socket fd, bool write, Time deadline) {
+    // poll/WSAPoll only: no FD_SETSIZE ceiling for high-fd processes.
     for (;;) {
         const auto now = Clock::now();
         if (now >= deadline) return false;
-        auto left = std::chrono::duration_cast<std::chrono::microseconds>(deadline - now);
-        fd_set read_set, write_set, except_set;
-        FD_ZERO(&read_set); FD_ZERO(&write_set); FD_ZERO(&except_set);
-        if (write) FD_SET(fd, &write_set); else FD_SET(fd, &read_set);
-        FD_SET(fd, &except_set);
-        timeval timeout{};
-        timeout.tv_sec = static_cast<decltype(timeout.tv_sec)>(left.count() / 1000000);
-        timeout.tv_usec = static_cast<decltype(timeout.tv_usec)>(left.count() % 1000000);
+        const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+        const int timeout_ms = left_ms > 1000000 ? 1000000 : static_cast<int>(left_ms);
+        pollfd pfd{fd, static_cast<short>(write ? POLLOUT : POLLIN), 0};
 #ifdef _WIN32
-        const int result = ::select(0, &read_set, &write_set, &except_set, &timeout);
+        const int result = ::WSAPoll(&pfd, 1, timeout_ms);
 #else
-        const int result = ::select(fd + 1, &read_set, &write_set, &except_set, &timeout);
+        const int result = ::poll(&pfd, 1, timeout_ms);
 #endif
-        if (result > 0) return true;
+        if (result > 0) return pfd.revents != 0;
         if (result == 0) return false;
-        if (!interrupted(socket_error())) throw std::runtime_error("Socket select failed");
+        if (!interrupted(socket_error())) throw std::runtime_error("Socket poll failed");
     }
 }
 
@@ -590,6 +576,8 @@ public:
     explicit Broker(const BrokerConfig& config)
         : config_(config), context_(nullptr, SSL_CTX_free) {
         if (config.port == 0 || config.idle_timeout_ms < 0 || config.idle_timeout_ms > 3600000 ||
+            config.global_queue_frames == 0 || config.global_queue_frames > 10000000 ||
+            config.global_queue_bytes == 0 || config.global_queue_bytes > 1024U * 1024U * 1024U ||
             config.run_seconds <= 0 || config.run_seconds > 86400 ||
             config.max_clients == 0 || config.max_clients > kClientLimit || config.token.size() > 1024 ||
             config.token_secret.size() > 1024 || has_nul(config.token_secret) ||
@@ -666,8 +654,26 @@ private:
         return found == clients_.end() ? nullptr : found->second.get();
     }
     bool note_hello_failure(Client& client) {
-        auto& attempts = hello_failures_[client.remote_ip.empty() ? "unknown" : client.remote_ip];
+        const std::string key = client.remote_ip.empty() ? "unknown" : client.remote_ip;
         const auto now = Clock::now();
+        auto found = hello_failures_.find(key);
+        if (found == hello_failures_.end()) {
+            if (hello_failures_.size() >= kHelloFailureTableLimit) {
+                // Bounded memory under multi-source IP scan pressure: evict
+                // fully-expired entries first, then fail closed if still full.
+                for (auto it = hello_failures_.begin();
+                     it != hello_failures_.end() && hello_failures_.size() >= kHelloFailureTableLimit;) {
+                    auto& deque = it->second;
+                    while (!deque.empty() && deque.front() < now - std::chrono::seconds(60))
+                        deque.pop_front();
+                    it = deque.empty() ? hello_failures_.erase(it) : std::next(it);
+                }
+                if (hello_failures_.size() >= kHelloFailureTableLimit)
+                    return true;
+            }
+            found = hello_failures_.emplace(key, std::deque<Time>{}).first;
+        }
+        auto& attempts = found->second;
         while (!attempts.empty() && attempts.front() < now - std::chrono::seconds(60))
             attempts.pop_front();
         attempts.push_back(now);
@@ -677,7 +683,8 @@ private:
     bool can_queue(const Client& client, std::size_t bytes) const noexcept {
         return client.outgoing.size() + client.held.size() + 1 < kFrameQueueLimit &&
                client.queued_bytes + bytes < kByteQueueLimit &&
-               queued_frames_ + 1 < kGlobalFrameLimit && queued_bytes_ + bytes < kGlobalByteLimit;
+               queued_frames_ + 1 < config_.global_queue_frames &&
+               queued_bytes_ + bytes < config_.global_queue_bytes;
     }
     void account_add(Client& client, std::size_t bytes) noexcept {
         client.queued_bytes += bytes; queued_bytes_ += bytes; ++queued_frames_;

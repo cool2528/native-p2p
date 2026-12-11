@@ -44,6 +44,7 @@ struct SessionDiagnostics {
     std::uint64_t stream_bytes_received = 0; // payload bytes delivered in order
     std::uint64_t retransmits = 0;
     std::uint64_t dropped_outbound = 0; // queue-full / test loss drops
+    std::uint64_t relay_bytes_transmitted = 0; // via signaling relay, both directions
     double rtt_ema_ms = 0;
     std::uint32_t ice_candidate_pairs = 0;
     std::uint32_t ice_failed_candidate_pairs = 0;
