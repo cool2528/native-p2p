@@ -160,7 +160,11 @@ if not a.smoke_only:
     shutil.copytree(ROOT / 'config', staging / 'config')
     revision = command(['git', 'rev-parse', 'HEAD']).strip()
     application_version = command([a.build_dir / 'bin' / ('p2p_peer' + SUFFIX), '--version']).strip()
-    if application_version != 'NativeP2P 0.2.0 (manual-auto, ice-diagnostics, stun-test)':
+    cmake_text = (ROOT / 'CMakeLists.txt').read_text(encoding='utf-8')
+    version_match = re.search(r'project\(native_p2p VERSION ([0-9]+\.[0-9]+\.[0-9]+)', cmake_text)
+    expected_version = f"NativeP2P {version_match.group(1)} (manual-auto, ice-diagnostics, stun-test)" \
+        if version_match else None
+    if application_version != expected_version:
         raise RuntimeError('Runtime version/capabilities differ from the expected automatic manual build')
     dependency_record = env.get('NATIVEP2P_OPENSSL_RECORD')
     record = json.loads(Path(dependency_record).read_text(encoding='utf-8')) if dependency_record else {}
