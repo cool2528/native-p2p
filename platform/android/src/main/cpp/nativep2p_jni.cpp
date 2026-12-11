@@ -28,28 +28,45 @@ struct Holder {
     ListenerCtx *ctx = nullptr;
 };
 
+// Thread-local JVM attachment so native worker threads attach once and detach
+// on thread exit instead of attaching/detaching on every callback.
+struct ThreadJvmAttachment {
+    JavaVM *vm = nullptr;
+    JNIEnv *env = nullptr;
+    bool attached_by_us = false;
+    JNIEnv *get(JavaVM *java_vm) {
+        if (!java_vm)
+            return nullptr;
+        if (env && vm == java_vm)
+            return env;
+        JNIEnv *cur = nullptr;
+        if (java_vm->GetEnv(reinterpret_cast<void **>(&cur), JNI_VERSION_1_6) == JNI_OK)
+            return cur;
+#if defined(__ANDROID__)
+        if (java_vm->AttachCurrentThread(&cur, nullptr) == JNI_OK) {
+#else
+        void *void_env = nullptr;
+        if (java_vm->AttachCurrentThread(&void_env, nullptr) == JNI_OK) {
+            cur = reinterpret_cast<JNIEnv *>(void_env);
+#endif
+            vm = java_vm;
+            env = cur;
+            attached_by_us = true;
+            return cur;
+        }
+        return nullptr;
+    }
+    ~ThreadJvmAttachment() {
+        if (attached_by_us && vm)
+            vm->DetachCurrentThread();
+    }
+};
+
 struct EnvGuard {
     JNIEnv *env = nullptr;
-    JavaVM *vm = nullptr;
-    bool attached = false;
-    explicit EnvGuard(JavaVM *java_vm) : vm(java_vm) {
-        if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED) {
-#if defined(__ANDROID__)
-            // Android's jni.h takes JNIEnv**; desktop JDKs take void**.
-            if (vm->AttachCurrentThread(&env, nullptr) == JNI_OK)
-                attached = true;
-#else
-            void *void_env = nullptr;
-            if (vm->AttachCurrentThread(&void_env, nullptr) == JNI_OK) {
-                env = reinterpret_cast<JNIEnv *>(void_env);
-                attached = true;
-            }
-#endif
-        }
-    }
-    ~EnvGuard() {
-        if (attached && vm)
-            vm->DetachCurrentThread();
+    explicit EnvGuard(JavaVM *java_vm) {
+        thread_local ThreadJvmAttachment attachment;
+        env = attachment.get(java_vm);
     }
 };
 
@@ -271,15 +288,20 @@ JNIEXPORT jstring JNICALL Java_com_nativep2p_NativeP2P_nativeDiagnosticsJson(JNI
     Holder *holder = as_holder(handle);
     if (!holder || !holder->engine)
         return env->NewStringUTF("{}");
-    const int needed = np2p_diagnostics_json(holder->engine, nullptr, 0);
-    if (needed < 0)
-        return env->NewStringUTF("{}");
-    std::string buffer(static_cast<std::size_t>(needed) + 1, '\0');
-    const int written = np2p_diagnostics_json(holder->engine, buffer.data(), buffer.size());
-    if (written < 0)
-        return env->NewStringUTF("{}");
-    buffer.resize(static_cast<std::size_t>(written));
-    return env->NewStringUTF(buffer.c_str());
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        const int needed = np2p_diagnostics_json(holder->engine, nullptr, 0);
+        if (needed < 0)
+            return env->NewStringUTF("{}");
+        std::string buffer(static_cast<std::size_t>(needed) + 1, '\0');
+        const int written = np2p_diagnostics_json(holder->engine, buffer.data(), buffer.size());
+        if (written < 0)
+            return env->NewStringUTF("{}");
+        if (static_cast<std::size_t>(written) < buffer.size()) {
+            buffer.resize(static_cast<std::size_t>(written));
+            return env->NewStringUTF(buffer.c_str());
+        }
+    }
+    return env->NewStringUTF("{}");
 }
 
 JNIEXPORT void JNICALL Java_com_nativep2p_NativeP2P_nativeDestroy(JNIEnv *env, jclass, jlong handle) {

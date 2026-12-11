@@ -232,7 +232,6 @@ struct QuicEngine::Impl {
             SSL_CTX_use_PrivateKey(ssl_ctx, pkey) != 1 ||
             SSL_CTX_check_private_key(ssl_ctx) != 1)
             throw std::runtime_error("Loading ephemeral QUIC certificate failed");
-        SSL_CTX_set_ex_data(ssl_ctx, expected_fp_ex_index(), &expected_fp);
         SSL_CTX_set_verify(ssl_ctx,
                            SSL_VERIFY_PEER | (role == QuicRole::Server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0),
                            verify_fingerprint_cb);
@@ -466,12 +465,13 @@ struct QuicEngine::Impl {
             const bool deliver_eof = it->second.header_done && !it->second.eof_delivered;
             const std::uint32_t app_id = it->second.app_id;
             impl->receivers.erase(it);
-            // Replenish the peer's unidirectional stream credit so long-lived
-            // sessions sending >100k chunk streams never hit STREAM_ID_BLOCKED.
-            ngtcp2_conn_extend_max_streams_uni(conn, 1);
             if (deliver_eof && impl->cb.on_stream_eof)
                 impl->cb.on_stream_eof(app_id);
         }
+        // Always replenish credit for any peer-initiated unidirectional stream
+        // (even if reset before any data arrived) to prevent stream-ID exhaustion.
+        if (!ngtcp2_conn_is_local_stream(conn, stream_id) && !ngtcp2_is_bidi_stream(stream_id))
+            ngtcp2_conn_extend_max_streams_uni(conn, 1);
         auto map_it = impl->send_app_by_quic.find(stream_id);
         if (map_it != impl->send_app_by_quic.end()) {
             const std::uint32_t app_id = map_it->second;
@@ -537,7 +537,7 @@ bool QuicEngine::on_packet(const Bytes &packet, std::uint64_t now_ns) {
             return true; // stray packet before handshake start: drop
         ngtcp2_pkt_hd hd{};
         const ngtcp2_ssize decoded = ngtcp2_pkt_decode_hd_long(&hd, packet.data(), packet.size());
-        if (decoded <= 0 || hd.version != NGTCP2_PROTO_VER_V1)
+        if (decoded <= 0 || hd.version != NGTCP2_PROTO_VER_V1 || hd.type != NGTCP2_PKT_INITIAL)
             return true; // not a usable Initial: drop silently
         try {
             impl.create_server_conn(hd.scid, hd.dcid, hd.version, now_ns);
@@ -558,7 +558,7 @@ bool QuicEngine::on_packet(const Bytes &packet, std::uint64_t now_ns) {
         }
         // RETRY/DRAINING/etc: let the pump produce any response packet.
     }
-    pump(now_ns);
+    impl.sync_connected();
     return !impl.failed;
 }
 
@@ -566,6 +566,8 @@ bool QuicEngine::stream_write(std::uint32_t app_stream_id, const Bytes &data) {
     Impl &impl = *impl_;
     if (impl.failed)
         return false;
+    if (data.empty())
+        return true;
     Impl::SendState &send = impl.senders[app_stream_id];
     if (send.fin_requested)
         return false; // stream already closed for writing
@@ -591,6 +593,8 @@ bool QuicEngine::stream_write(std::uint32_t app_stream_id, const Bytes &data) {
 
 bool QuicEngine::stream_close(std::uint32_t app_stream_id) {
     Impl &impl = *impl_;
+    if (impl.failed)
+        return false;
     Impl::SendState &send = impl.senders[app_stream_id];
     if (send.next_offset == 0) {
         // Header-only segment so the receiver can learn the app id.
@@ -671,8 +675,10 @@ void QuicEngine::pump(std::uint64_t now_ns) {
                 int64_t sid = -1;
                 const int rc = ngtcp2_conn_open_uni_stream(impl.conn, &sid, nullptr);
                 if (rc != 0) {
-                    if (rc == NGTCP2_ERR_STREAM_ID_BLOCKED)
-                        goto pump_done;
+                    if (rc == NGTCP2_ERR_STREAM_ID_BLOCKED) {
+                        picked->head_blocked = true;
+                        continue; // allow already-open streams and ACKs to proceed
+                    }
                     impl.fail(std::string("ngtcp2_conn_open_uni_stream failed: ") + ngtcp2_strerror(rc));
                     goto pump_done;
                 }

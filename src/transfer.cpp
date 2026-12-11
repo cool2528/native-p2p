@@ -456,10 +456,17 @@ struct TransferManager::Impl {
         }
         if (!recv || recv->cancelled)
             return;
-        if (ok && in.chunk_index < recv->chunk_hashes.size())
-            ok = recv->chunk_hashes[static_cast<std::size_t>(in.chunk_index)] == in.chunk_hash;
-        else
+        if (ok && in.chunk_index < recv->chunk_hashes.size()) {
+            const std::uint64_t expected_offset = in.chunk_index * recv->chunk_size;
+            const std::uint64_t expected_len =
+                expected_offset < recv->total
+                    ? std::min<std::uint64_t>(recv->chunk_size, recv->total - expected_offset)
+                    : 0;
+            ok = in.data_len == expected_len &&
+                 recv->chunk_hashes[static_cast<std::size_t>(in.chunk_index)] == in.chunk_hash;
+        } else {
             ok = false;
+        }
         if (!ok) {
             Bytes payload;
             put_u64(payload, in.tid);
@@ -1164,8 +1171,10 @@ struct TransferManager::Impl {
             }
             if (send) {
                 std::lock_guard<std::mutex> lock(send->mutex);
-                send->nacks.insert(index);
-                send->cv.notify_all();
+                if (index < send->chunk_hashes.size()) {
+                    send->nacks.insert(index);
+                    send->cv.notify_all();
+                }
             }
             break;
         }
@@ -1192,6 +1201,10 @@ struct TransferManager::Impl {
             }
             if (recv) {
                 recv->cancelled = true;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    receives.erase(tid);
+                }
                 if (cb.on_error)
                     cb.on_error(tid, "transfer cancelled by peer");
             }
@@ -1336,6 +1349,10 @@ void TransferManager::cancel(std::uint64_t transfer_id) {
     }
     if (recv) {
         recv->cancelled = true;
+        {
+            std::lock_guard<std::mutex> lock(impl_->mutex);
+            impl_->receives.erase(transfer_id);
+        }
         Bytes payload;
         put_u64(payload, transfer_id);
         impl_->send_control(7, payload); // tell the sender, if any

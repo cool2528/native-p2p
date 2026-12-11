@@ -189,13 +189,18 @@ public final class NativeP2P {
     /// JSON diagnostics snapshot (counters, selected pair, ICE diagnostics).
     public var diagnosticsJson: String {
         guard let engine else { return "{}" }
-        let needed = np2p_diagnostics_json(engine, nil, 0)
-        guard needed > 0 else { return "{}" }
-        var buffer = [CChar](repeating: 0, count: Int(needed) + 1)
-        let written = np2p_diagnostics_json(engine, &buffer, buffer.count)
-        guard written > 0 else { return "{}" }
-        let count = Int(written)
-        return String(bytes: buffer[..<count].map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? "{}"
+        for _ in 0..<3 {
+            let needed = np2p_diagnostics_json(engine, nil, 0)
+            guard needed > 0 else { return "{}" }
+            var buffer = [CChar](repeating: 0, count: Int(needed) + 1)
+            let written = np2p_diagnostics_json(engine, &buffer, buffer.count)
+            guard written > 0 else { return "{}" }
+            if Int(written) < buffer.count {
+                let count = Int(written)
+                return String(bytes: buffer[..<count].map { UInt8(bitPattern: $0) }, encoding: .utf8) ?? "{}"
+            }
+        }
+        return "{}"
     }
 
     @discardableResult

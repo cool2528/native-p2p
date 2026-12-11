@@ -889,6 +889,23 @@ void Session::Impl::run() {
                              cfg.offer ? peer_nonce : local_nonce, cfg.room, cfg.offer);
         OPENSSL_cleanse(session_key.data(), session_key.size());
 
+        // Declare Inbox and probe_contexts BEFORE agent so exception unwinding
+        // always destroys the libjuice agent (joining its thread) before any
+        // callback userdata is torn down.
+        Inbox inbox;
+        struct ActiveInboxGuard {
+            Session::Impl *impl;
+            ActiveInboxGuard(Session::Impl *self, Inbox *in) : impl(self) {
+                std::lock_guard<std::mutex> lock(impl->mutex);
+                impl->active_inbox = in;
+            }
+            ~ActiveInboxGuard() {
+                std::lock_guard<std::mutex> lock(impl->mutex);
+                impl->active_inbox = nullptr;
+            }
+        } inbox_guard(this, &inbox);
+        std::vector<ProbeContext> probe_contexts;
+
         // --- QUIC data plane setup (negotiated over channel 0) ---
         auto now_ns = [] {
             return static_cast<std::uint64_t>(
@@ -938,18 +955,6 @@ void Session::Impl::run() {
         // restart() can re-derive; it is cleansed only in ~Impl below.
 
         // --- ICE setup ---
-        Inbox inbox;
-        struct ActiveInboxGuard {
-            Session::Impl *impl;
-            ActiveInboxGuard(Session::Impl *self, Inbox *in) : impl(self) {
-                std::lock_guard<std::mutex> lock(impl->mutex);
-                impl->active_inbox = in;
-            }
-            ~ActiveInboxGuard() {
-                std::lock_guard<std::mutex> lock(impl->mutex);
-                impl->active_inbox = nullptr;
-            }
-        } inbox_guard(this, &inbox);
         std::deque<Bytes> early_quic_packets;
         const bool relay_required = cfg.sdk.relay_mode == RelayMode::RelayRequired;
         const bool prediction_enabled =
@@ -962,7 +967,7 @@ void Session::Impl::run() {
                 numeric_pool.clear(); // fall back to plain srflx gathering below
             }
         }
-        std::vector<ProbeContext> probe_contexts(numeric_pool.size());
+        probe_contexts.resize(numeric_pool.size());
         for (std::size_t i = 0; i < probe_contexts.size(); ++i)
             probe_contexts[i] = {&inbox, i};
 
@@ -1444,7 +1449,6 @@ void Session::Impl::run() {
                         Bytes packet(plain->begin() + 3, plain->end());
                         if (packet.size() != len)
                             throw std::runtime_error("Invalid relay packet length");
-                        reader.done();
                         relay_bytes_ += packet.size();
                         handle_sealed1(packet);
                     } else if (kind == 'H') {
@@ -1539,7 +1543,7 @@ void Session::Impl::run() {
             if (quic && quic_started)
                 quic->pump(now_ns());
             if (quic && quic->failed()) {
-                if (quic_was_connected)
+                if (quic_was_connected || cfg.sdk.data_plane_mode == DataPlaneMode::QuicV1)
                     throw SessionFailure(SessionError::ProtocolError,
                                          quic_error.empty() ? "QUIC connection failed" : quic_error);
                 quic.reset();
@@ -1666,11 +1670,13 @@ void Session::Impl::run() {
                         transmit_plain(plain);
                     }
                     for (auto &[stream_id, data] : stream_app) {
-                        if (quic && quic_started && !legacy_streams.count(stream_id)) {
-                            if (quic->connected())
-                                quic->stream_write(stream_id, data);
-                            else
+                        if (quic && (!quic_decided || quic_started) && !legacy_streams.count(stream_id)) {
+                            if (quic_started && quic->connected()) {
+                                if (!quic->stream_write(stream_id, data))
+                                    sub_saturating(stream_queued_bytes_, data.size());
+                            } else {
                                 held_stream_app.emplace_back(stream_id, std::move(data));
+                            }
                             continue;
                         }
                         legacy_streams.insert(stream_id);
@@ -1683,8 +1689,8 @@ void Session::Impl::run() {
                         }
                     }
                     for (const std::uint32_t stream_id : fin_requests) {
-                        if (quic && quic_started && !legacy_streams.count(stream_id)) {
-                            if (quic->connected())
+                        if (quic && (!quic_decided || quic_started) && !legacy_streams.count(stream_id)) {
+                            if (quic_started && quic->connected())
                                 quic->stream_close(stream_id);
                             else
                                 held_fin.insert(stream_id);
