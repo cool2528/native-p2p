@@ -227,7 +227,8 @@ Context make_context(bool server) {
 }
 
 bool loopback_name(std::string_view host) noexcept {
-    return host == "127.0.0.1" || host == "::1" || host == "localhost";
+    // 10.0.2.2 is the Android emulator's alias for the host loopback interface.
+    return host == "127.0.0.1" || host == "::1" || host == "localhost" || host == "10.0.2.2";
 }
 bool has_nul(std::string_view text) noexcept { return text.find('\0') != std::string_view::npos; }
 bool numeric_address(const std::string& host) noexcept {
