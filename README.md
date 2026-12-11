@@ -4,7 +4,7 @@ NativeP2P 是自主研发的 C++ P2P 连接组件，基于标准协议和开源�
 
 ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libjuice；TLS 与密码算法来自 OpenSSL。依赖来源、修改范围和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
-当前版本为 `0.1.0`，CMake 项目名为 `native_p2p`，采用 C++17。
+当前版本为 `0.2.0`（正式发布见 GitHub Releases），CMake 项目名为 `native_p2p`，采用 C++17；项目自有代码为 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
 
 ## 能力与程序
 
@@ -217,4 +217,4 @@ python .\scripts\integration.py --bin .\build\bin --out .\reports\verified-run -
 - [预测入口测试设计](docs/prediction-fixture.md)
 - [libjuice 同 socket 与 relay-only 扩展](docs/libjuice-extension.md)
 
-当前采用单次会话和固定网络接口；尚未实现 socket 池、自动网络切换、ICE restart、自动重登录、媒体处理、QUIC、KCP、SCTP 或通用可靠大文件协议。示例短消息只重试自身 Ping/Echo，尚无完整拥塞控制。会话密钥由 PSK 派生，当前协议没有前向保密（PFS）；每个新会话须使用新随机 nonce，房间密钥须有足够随机性。
+CLI 示例程序采用单次会话；SDK 的 `Session` 提供 `restart()` 同房间重配对，但尚无 ICE restart、自动重登录、媒体处理、QUIC、KCP、SCTP 或通用可靠大文件协议。示例短消息只重试自身 Ping/Echo；SDK 的可靠 Stream 已实现分片/重传/背压，但尚无完整拥塞控制。PSK 模式（v1）没有前向保密（PFS）；X25519 模式（v2，`public-beta` 预置）提供前向保密。每个新会话须使用新随机 nonce，房间密钥须有足够随机性。
