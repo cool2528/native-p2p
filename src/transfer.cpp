@@ -1,0 +1,1197 @@
+#include "p2p/transfer.hpp"
+
+#include "p2p/wire.hpp"
+#include <openssl/evp.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstring>
+#include <deque>
+#include <filesystem>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <set>
+#include <thread>
+
+namespace p2p {
+namespace {
+using Clock = std::chrono::steady_clock;
+using Hash = std::array<std::uint8_t, 32>;
+
+void put_u64(Bytes &out, std::uint64_t value) {
+    for (int shift = 56; shift >= 0; shift -= 8)
+        out.push_back(static_cast<std::uint8_t>(value >> shift));
+}
+void put_u32_value(Bytes &out, std::uint32_t value) { put_u32(out, value); }
+void put_u32_at(std::uint8_t *p, std::uint32_t value) {
+    p[0] = static_cast<std::uint8_t>(value >> 24);
+    p[1] = static_cast<std::uint8_t>(value >> 16);
+    p[2] = static_cast<std::uint8_t>(value >> 8);
+    p[3] = static_cast<std::uint8_t>(value);
+}
+
+struct Reader {
+    const std::uint8_t *data;
+    std::size_t size;
+    std::size_t pos = 0;
+    void need(std::size_t n) const {
+        if (n > size - pos)
+            throw std::runtime_error("truncated transfer frame");
+    }
+    std::uint8_t u8() {
+        need(1);
+        return data[pos++];
+    }
+    std::uint16_t u16() {
+        need(2);
+        const std::uint16_t v = static_cast<std::uint16_t>((data[pos] << 8) | data[pos + 1]);
+        pos += 2;
+        return v;
+    }
+    std::uint32_t u32() {
+        need(4);
+        std::uint32_t v = 0;
+        for (int i = 0; i < 4; ++i)
+            v = (v << 8) | data[pos++];
+        return v;
+    }
+    std::uint64_t u64() {
+        need(8);
+        std::uint64_t v = 0;
+        for (int i = 0; i < 8; ++i)
+            v = (v << 8) | data[pos++];
+        return v;
+    }
+    Bytes bytes(std::size_t n) {
+        need(n);
+        Bytes out(data + pos, data + pos + n);
+        pos += n;
+        return out;
+    }
+    Hash hash() {
+        need(32);
+        Hash out{};
+        std::copy_n(data + pos, 32, out.begin());
+        pos += 32;
+        return out;
+    }
+    void done() const {
+        if (pos != size)
+            throw std::runtime_error("trailing transfer frame bytes");
+    }
+};
+
+struct Sha256 {
+    EVP_MD_CTX *ctx = EVP_MD_CTX_new();
+    Sha256() {
+        if (!ctx || EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("SHA-256 init failed");
+    }
+    ~Sha256() { EVP_MD_CTX_free(ctx); }
+    Sha256(const Sha256 &) = delete;
+    Sha256 &operator=(const Sha256 &) = delete;
+    void update(const void *data, std::size_t len) {
+        if (len && EVP_DigestUpdate(ctx, data, len) != 1)
+            throw std::runtime_error("SHA-256 update failed");
+    }
+    Hash finish() {
+        Hash out{};
+        unsigned int size = 0;
+        if (EVP_DigestFinal_ex(ctx, out.data(), &size) != 1 || size != out.size())
+            throw std::runtime_error("SHA-256 finish failed");
+        return out;
+    }
+};
+
+Hash sha256_of(const void *data, std::size_t len) {
+    Sha256 hasher;
+    hasher.update(data, len);
+    return hasher.finish();
+}
+
+std::string to_hex(const Hash &hash) {
+    static constexpr char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(64);
+    for (const std::uint8_t byte : hash) {
+        out.push_back(digits[byte >> 4]);
+        out.push_back(digits[byte & 15]);
+    }
+    return out;
+}
+
+std::uint64_t hash_first_u64(const Hash &hash) {
+    std::uint64_t value = 0;
+    for (int i = 0; i < 8; ++i)
+        value = (value << 8) | hash[static_cast<std::size_t>(i)];
+    return value;
+}
+
+Hash merkle_root(std::vector<Hash> level) {
+    if (level.empty())
+        return sha256_of("", 0);
+    while (level.size() > 1) {
+        std::vector<Hash> next;
+        for (std::size_t i = 0; i < level.size(); i += 2) {
+            if (i + 1 >= level.size()) {
+                next.push_back(level[i]);
+            } else {
+                Sha256 hasher;
+                hasher.update(level[i].data(), level[i].size());
+                hasher.update(level[i + 1].data(), level[i + 1].size());
+                next.push_back(hasher.finish());
+            }
+        }
+        level = std::move(next);
+    }
+    return level.front();
+}
+
+bool bitmap_get(const std::vector<std::uint8_t> &bitmap, std::uint64_t index) {
+    const std::size_t byte = static_cast<std::size_t>(index / 8);
+    return byte < bitmap.size() && (bitmap[byte] >> (index % 8)) & 1u;
+}
+void bitmap_set(std::vector<std::uint8_t> &bitmap, std::uint64_t index) {
+    bitmap[static_cast<std::size_t>(index / 8)] |=
+        static_cast<std::uint8_t>(1u << (index % 8));
+}
+
+std::string sanitize_name(const std::string &name) {
+    const std::string base = std::filesystem::path(name).filename().string();
+    if (base.empty() || base == "." || base == "..")
+        return {};
+    for (const unsigned char c : base)
+        if (c < 0x20 || c == '/' || c == '\\')
+            return {};
+    return base;
+}
+
+constexpr char kChunkMagic[4] = {'N', 'P', 'C', '1'};
+constexpr std::size_t kChunkHeaderSize = 4 + 8 + 8 + 4 + 32;
+constexpr std::uint32_t kMaxChunkSize = 16u * 1024 * 1024;
+
+} // namespace
+
+struct TransferManager::Impl {
+    Session &session;
+    TransferConfig config;
+    TransferCallbacks cb;
+    std::atomic<bool> stopping{false};
+    std::atomic<std::uint32_t> next_app_stream_{1};
+
+    struct SendTransfer {
+        std::uint64_t tid = 0;
+        std::string path;
+        std::uint64_t total = 0;
+        std::uint32_t chunk_size = 0;
+        std::vector<Hash> chunk_hashes;
+        Hash root{};
+        Hash full_sha{};
+        std::vector<std::uint8_t> have_bitmap;
+        bool resume_received = false;
+        bool done = false;
+        bool failed = false;
+        std::atomic<bool> cancelled{false};
+        bool reported = false;
+        std::set<std::uint64_t> nacks;
+        std::mutex mutex;
+        std::condition_variable cv;
+        // progress speed tracking (guarded by mutex)
+        Clock::time_point last_progress_time{};
+        std::uint64_t last_progress_bytes = 0;
+        double speed_bps = 0;
+    };
+    struct RecvTransfer {
+        std::uint64_t tid = 0;
+        std::string name;
+        std::uint64_t total = 0;
+        std::uint32_t chunk_size = 0;
+        std::uint64_t chunk_count = 0;
+        std::vector<Hash> chunk_hashes;
+        Hash root{};
+        std::filesystem::path part_path;
+        std::filesystem::path state_path;
+        std::filesystem::path final_path;
+        std::vector<std::uint8_t> bitmap;
+        std::uint64_t verified_bytes = 0;
+        std::atomic<bool> cancelled{false};
+        Clock::time_point last_progress_time{};
+        std::uint64_t last_progress_bytes = 0;
+        double speed_bps = 0;
+    };
+    struct WriteJob {
+        std::uint64_t tid = 0;
+        std::uint64_t chunk_index = 0;
+        Bytes data;
+    };
+    struct InStream {
+        enum class Mode { Undecided, Host, Transfer, Drop } mode = Mode::Undecided;
+        std::vector<std::uint8_t> header; // sniff/header accumulation (<=56B)
+        std::uint64_t tid = 0;
+        std::uint64_t chunk_index = 0;
+        std::uint32_t data_len = 0;
+        Hash chunk_hash{};
+        Bytes buffer;
+    };
+
+    std::mutex mutex;
+    std::map<std::uint64_t, std::shared_ptr<SendTransfer>> sends;
+    std::map<std::uint64_t, std::shared_ptr<RecvTransfer>> receives;
+    std::map<std::uint32_t, InStream> instreams; // session worker thread only
+    Bytes ctrl_rx;                                // session worker thread only
+    std::map<std::uint64_t, std::thread> sender_threads; // keyed by transfer id
+
+    std::thread writer_thread;
+    std::deque<WriteJob> write_queue;
+    std::uint64_t write_queue_bytes = 0; // guarded by write_mutex
+    std::mutex write_mutex;
+    std::condition_variable write_cv;
+    std::condition_variable write_space_cv;
+    std::map<std::uint64_t, std::ofstream> part_streams; // writer thread only
+
+    // Lifetime guard for the Session callbacks installed below: the Session
+    // may invoke them on its worker/QUIC thread while this manager is being
+    // destroyed on another thread. The guard mutex is held for the whole
+    // handler call and ~Impl flips `callback_alive` under the same mutex, so
+    // a handler either runs to completion before teardown or never touches
+    // `this`. The shared_ptrs keep the guard alive if a copied std::function
+    // outlives the manager inside the Session.
+    std::shared_ptr<std::mutex> callback_mutex = std::make_shared<std::mutex>();
+    std::shared_ptr<std::atomic<bool>> callback_alive = std::make_shared<std::atomic<bool>>(true);
+
+    Impl(Session &session_ref, TransferConfig cfg, TransferCallbacks callbacks)
+        : session(session_ref), config(std::move(cfg)), cb(std::move(callbacks)) {
+        SessionCallbacks wrapped;
+        wrapped.on_stream_data = [this, guard = callback_mutex, alive = callback_alive](std::uint32_t id,
+                                                                                         const Bytes &data) {
+            std::lock_guard<std::mutex> lock(*guard);
+            if (alive->load())
+                handle_stream_data(id, data);
+        };
+        wrapped.on_stream_eof = [this, guard = callback_mutex, alive = callback_alive](std::uint32_t id) {
+            std::lock_guard<std::mutex> lock(*guard);
+            if (alive->load())
+                handle_stream_eof(id);
+        };
+        if (!session.set_stream_callbacks(std::move(wrapped)))
+            throw std::runtime_error("failed to install transfer stream callbacks");
+        writer_thread = std::thread([this] { writer_loop(); });
+    }
+    ~Impl() {
+        // Wake a handler blocked on the bounded write queue first: it holds
+        // callback_mutex while waiting, so stopping must be signaled before
+        // acquiring that mutex below.
+        stopping = true;
+        write_space_cv.notify_all();
+        write_cv.notify_all();
+        session.disable_stream_callbacks();
+        {
+            std::lock_guard<std::mutex> lock(*callback_mutex);
+            callback_alive->store(false);
+        }
+        {
+            std::vector<std::shared_ptr<SendTransfer>> pending_sends;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                for (auto &[tid, send] : sends)
+                    pending_sends.push_back(send);
+            }
+            for (const auto &send : pending_sends) {
+                send->cancelled = true;
+                send->cv.notify_all();
+            }
+        }
+        write_cv.notify_all();
+        write_space_cv.notify_all();
+        if (writer_thread.joinable())
+            writer_thread.join();
+        std::map<std::uint64_t, std::thread> threads;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            threads.swap(sender_threads);
+        }
+        for (auto &[id, thread] : threads)
+            if (thread.joinable())
+                thread.join();
+    }
+
+    // ---------- control channel ----------
+    void send_control(std::uint8_t type, const Bytes &payload) {
+        Bytes frame;
+        put_u32(frame, static_cast<std::uint32_t>(payload.size() + 1));
+        frame.push_back(type);
+        frame.insert(frame.end(), payload.begin(), payload.end());
+        (void)session.stream_write(0, frame);
+    }
+
+    void handle_stream_data(std::uint32_t stream_id, const Bytes &data) {
+        if (stream_id == 0) {
+            ctrl_rx.insert(ctrl_rx.end(), data.begin(), data.end());
+            if (ctrl_rx.size() > 136u * 1024 * 1024)
+                ctrl_rx.clear(); // peer violated the frame cap; resync
+            parse_control();
+            return;
+        }
+        InStream &in = instreams[stream_id];
+        std::size_t off = 0;
+        if (in.mode == InStream::Mode::Undecided) {
+            while (off < data.size() && in.header.size() < kChunkHeaderSize) {
+                const std::size_t hs = in.header.size();
+                if (hs < 4 && data[off] != static_cast<std::uint8_t>(kChunkMagic[hs])) {
+                    in.mode = InStream::Mode::Host;
+                    if (config.host_on_stream_data)
+                        config.host_on_stream_data(stream_id, Bytes(in.header.begin(), in.header.end()));
+                    in.header.clear();
+                    break;
+                }
+                in.header.push_back(data[off++]);
+            }
+            if (in.mode == InStream::Mode::Undecided) {
+                if (in.header.size() < kChunkHeaderSize)
+                    return;
+                if (in.header.size() >= 4 &&
+                    std::memcmp(in.header.data(), kChunkMagic, 4) != 0) {
+                    in.mode = InStream::Mode::Host;
+                    if (config.host_on_stream_data)
+                        config.host_on_stream_data(stream_id, in.header);
+                    in.header.clear();
+                } else {
+                    try {
+                        Reader r{in.header.data(), in.header.size()};
+                        (void)r.bytes(4);
+                        in.tid = r.u64();
+                        in.chunk_index = r.u64();
+                        in.data_len = r.u32();
+                        in.chunk_hash = r.hash();
+                    } catch (...) {
+                        in.mode = InStream::Mode::Drop;
+                        return;
+                    }
+                    if (in.data_len > kMaxChunkSize) {
+                        in.mode = InStream::Mode::Drop;
+                        return;
+                    }
+                    in.buffer.reserve(in.data_len);
+                    in.mode = InStream::Mode::Transfer;
+                }
+            }
+        }
+        if (in.mode == InStream::Mode::Host) {
+            if (off < data.size() && config.host_on_stream_data)
+                config.host_on_stream_data(stream_id, Bytes(data.begin() + off, data.end()));
+            return;
+        }
+        if (in.mode == InStream::Mode::Transfer && off < data.size()) {
+            if (in.buffer.size() + (data.size() - off) > kMaxChunkSize) {
+                in.mode = InStream::Mode::Drop;
+                return;
+            }
+            in.buffer.insert(in.buffer.end(), data.begin() + off, data.end());
+        }
+    }
+
+    void handle_stream_eof(std::uint32_t stream_id) {
+        if (stream_id == 0)
+            return;
+        auto it = instreams.find(stream_id);
+        if (it == instreams.end())
+            return;
+        InStream in = std::move(it->second);
+        instreams.erase(it);
+        if (in.mode == InStream::Mode::Host || in.mode == InStream::Mode::Undecided) {
+            if (!in.header.empty() && config.host_on_stream_data)
+                config.host_on_stream_data(stream_id, in.header);
+            if (config.host_on_stream_eof)
+                config.host_on_stream_eof(stream_id);
+            return;
+        }
+        if (in.mode != InStream::Mode::Transfer)
+            return;
+        // Verify the complete chunk before it reaches the write queue.
+        bool ok = in.buffer.size() == in.data_len &&
+                  sha256_of(in.buffer.data(), in.buffer.size()) == in.chunk_hash;
+        std::shared_ptr<RecvTransfer> recv;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto found = receives.find(in.tid);
+            if (found != receives.end())
+                recv = found->second;
+        }
+        if (!recv || recv->cancelled)
+            return;
+        if (ok && in.chunk_index < recv->chunk_hashes.size())
+            ok = recv->chunk_hashes[static_cast<std::size_t>(in.chunk_index)] == in.chunk_hash;
+        else
+            ok = false;
+        if (!ok) {
+            Bytes payload;
+            put_u64(payload, in.tid);
+            put_u64(payload, in.chunk_index);
+            send_control(6, payload); // NACK
+            return;
+        }
+        {
+            // Bounded queue (32 MiB): the Session worker blocks here when the
+            // disk writer falls behind, which propagates backpressure to the
+            // sender through the transport instead of buffering unboundedly.
+            std::unique_lock<std::mutex> lock(write_mutex);
+            constexpr std::uint64_t kMaxWriteQueueBytes = 32ull * 1024 * 1024;
+            write_space_cv.wait(lock, [&] {
+                return stopping.load() ||
+                       write_queue_bytes + in.buffer.size() <= kMaxWriteQueueBytes || write_queue.empty();
+            });
+            if (stopping.load())
+                return;
+            write_queue_bytes += in.buffer.size();
+            write_queue.push_back(WriteJob{in.tid, in.chunk_index, std::move(in.buffer)});
+        }
+        write_cv.notify_one();
+    }
+
+    void parse_control() {
+        for (;;) {
+            if (ctrl_rx.size() < 4)
+                return;
+            const std::uint32_t len = (std::uint32_t(ctrl_rx[0]) << 24) |
+                                      (std::uint32_t(ctrl_rx[1]) << 16) |
+                                      (std::uint32_t(ctrl_rx[2]) << 8) | ctrl_rx[3];
+            if (len == 0 || len > 128u * 1024 * 1024) {
+                ctrl_rx.clear();
+                return;
+            }
+            if (ctrl_rx.size() < 4u + len)
+                return;
+            Bytes frame(ctrl_rx.begin() + 4, ctrl_rx.begin() + 4 + len);
+            ctrl_rx.erase(ctrl_rx.begin(), ctrl_rx.begin() + 4 + len);
+            try {
+                dispatch_control(frame);
+            } catch (...) {
+                // Malformed control traffic must not kill the session.
+            }
+        }
+    }
+
+    struct RecvOffer {
+        std::uint64_t tid = 0;
+        std::uint64_t total = 0;
+        std::uint32_t chunk_size = 0;
+        std::uint64_t chunk_count = 0;
+        Hash root{};
+        std::string name;
+        std::vector<Hash> chunk_hashes;
+    };
+
+    void persist_state(const std::shared_ptr<RecvTransfer> &recv) {
+        Bytes out{'N', 'P', '2', 'P', 'S', '1'};
+        put_u64(out, recv->tid);
+        put_u64(out, recv->total);
+        put_u32_value(out, recv->chunk_size);
+        out.insert(out.end(), recv->root.begin(), recv->root.end());
+        out.insert(out.end(), recv->bitmap.begin(), recv->bitmap.end());
+        const auto tmp_path = recv->state_path.string() + ".tmp";
+        std::ofstream file(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!file)
+            return;
+        file.write(reinterpret_cast<const char *>(out.data()), static_cast<std::streamsize>(out.size()));
+        file.flush();
+        file.close();
+        std::error_code ec;
+        std::filesystem::rename(tmp_path, recv->state_path, ec);
+    }
+
+    bool load_state(const std::shared_ptr<RecvTransfer> &recv) {
+        std::ifstream file(recv->state_path, std::ios::binary);
+        if (!file)
+            return false;
+        Bytes data((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
+        try {
+            Reader r{data.data(), data.size()};
+            const auto magic = r.bytes(6);
+            if (std::memcmp(magic.data(), "NP2PS1", 6) != 0)
+                return false;
+            if (r.u64() != recv->tid || r.u64() != recv->total || r.u32() != recv->chunk_size)
+                return false;
+            if (r.hash() != recv->root)
+                return false;
+            const std::size_t expected = static_cast<std::size_t>((recv->chunk_count + 7) / 8);
+            recv->bitmap = r.bytes(expected);
+            r.done();
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static double sample_speed(Clock::time_point &last_time, std::uint64_t &last_bytes, double &speed,
+                               bool &initialized, std::uint64_t now_bytes) {
+        const auto now = Clock::now();
+        if (!initialized) {
+            initialized = true;
+            last_time = now;
+            last_bytes = now_bytes;
+            return 0;
+        }
+        const double dt = std::chrono::duration_cast<std::chrono::duration<double>>(now - last_time).count();
+        if (dt > 0) {
+            const double instant = static_cast<double>(now_bytes - last_bytes) / dt;
+            speed = speed == 0 ? instant : speed * 0.7 + instant * 0.3;
+            last_time = now;
+            last_bytes = now_bytes;
+        }
+        return speed;
+    }
+
+    void handle_offer(RecvOffer &offer) {
+        const std::string name = sanitize_name(offer.name);
+        if (name.empty() || config.save_dir.empty()) {
+            Bytes payload;
+            put_u64(payload, offer.tid);
+            send_control(3, payload); // REJECT
+            return;
+        }
+        {
+            // Duplicate OFFER for an in-progress transfer: just re-send the
+            // current bitmap instead of resetting receiver state.
+            std::shared_ptr<RecvTransfer> existing;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = receives.find(offer.tid);
+                if (it != receives.end())
+                    existing = it->second;
+            }
+            if (existing) {
+                Bytes payload;
+                put_u64(payload, existing->tid);
+                payload.insert(payload.end(), existing->bitmap.begin(), existing->bitmap.end());
+                send_control(2, payload); // RESUME_BITMAP
+                return;
+            }
+        }
+        auto recv = std::make_shared<RecvTransfer>();
+        recv->tid = offer.tid;
+        recv->name = name;
+        recv->total = offer.total;
+        recv->chunk_size = offer.chunk_size;
+        recv->chunk_count = offer.chunk_count;
+        recv->chunk_hashes = offer.chunk_hashes;
+        recv->root = offer.root;
+        recv->bitmap.assign(static_cast<std::size_t>((offer.chunk_count + 7) / 8), 0);
+        const std::filesystem::path dir(config.save_dir);
+        recv->final_path = dir / name;
+        recv->part_path = dir / (name + ".np2p.part");
+        recv->state_path = dir / (name + ".np2p.state");
+        std::error_code ec;
+        std::filesystem::create_directories(dir, ec);
+        bool loaded = load_state(recv);
+        if (loaded && !std::filesystem::exists(recv->part_path)) {
+            // State without its data file is useless; start over (deferred
+            // until after the offer is accepted below).
+            loaded = false;
+            recv->bitmap.assign(static_cast<std::size_t>((offer.chunk_count + 7) / 8), 0);
+        }
+        if (loaded) {
+            // Re-verify previously completed chunks against the manifest.
+            std::ifstream part(recv->part_path, std::ios::binary);
+            recv->verified_bytes = 0;
+            for (std::uint64_t i = 0; i < offer.chunk_count; ++i) {
+                if (!bitmap_get(recv->bitmap, i))
+                    continue;
+                const std::uint64_t offset = i * offer.chunk_size;
+                const std::size_t len = static_cast<std::size_t>(
+                    std::min<std::uint64_t>(offer.chunk_size, offer.total - offset));
+                Bytes data(len);
+                part.seekg(static_cast<std::streamoff>(offset));
+                part.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(len));
+                const bool ok = static_cast<std::size_t>(part.gcount()) == len &&
+                                sha256_of(data.data(), data.size()) ==
+                                    offer.chunk_hashes[static_cast<std::size_t>(i)];
+                if (ok) {
+                    recv->verified_bytes += len;
+                } else {
+                    recv->bitmap[static_cast<std::size_t>(i / 8)] &=
+                        static_cast<std::uint8_t>(~(1u << (i % 8)));
+                }
+            }
+        }
+        TransferMeta meta{recv->tid, recv->name, recv->total, recv->chunk_size, recv->chunk_count,
+                          to_hex(recv->root), recv->verified_bytes};
+        bool accept = !cb.on_offer || cb.on_offer(meta);
+        if (!accept) {
+            Bytes payload;
+            put_u64(payload, offer.tid);
+            send_control(3, payload);
+            return;
+        }
+        if (!loaded) {
+            // Accepted: create/truncate the pre-sized part file now.
+            std::ofstream part(recv->part_path, std::ios::binary | std::ios::trunc);
+            part.close();
+            std::filesystem::resize_file(recv->part_path, offer.total, ec);
+        }
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            receives[recv->tid] = recv;
+        }
+        if (recv->chunk_count == 0) {
+            // Empty file: finalize immediately.
+            std::ofstream final_file(recv->final_path, std::ios::binary | std::ios::trunc);
+            final_file.close();
+            std::filesystem::remove(recv->part_path, ec);
+            std::filesystem::remove(recv->state_path, ec);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                receives.erase(recv->tid);
+            }
+            Bytes done_payload;
+            put_u64(done_payload, recv->tid);
+            done_payload.push_back(1);
+            send_control(5, done_payload);
+            if (cb.on_complete)
+                cb.on_complete(recv->tid, recv->final_path.string(), to_hex(sha256_of("", 0)));
+            return;
+        }
+        persist_state(recv);
+        Bytes payload;
+        put_u64(payload, recv->tid);
+        payload.insert(payload.end(), recv->bitmap.begin(), recv->bitmap.end());
+        send_control(2, payload); // RESUME_BITMAP
+        if (cb.on_progress)
+            cb.on_progress(recv->tid, recv->verified_bytes, recv->total, 0);
+        if (recv->verified_bytes >= recv->total) {
+            // All chunks were already verified on disk (interrupted after the
+            // last write, before finalize): finish without new data arriving.
+            finalize_receive(recv);
+        }
+    }
+
+    void finalize_receive(const std::shared_ptr<RecvTransfer> &recv) {
+        // Runs on the writer thread.
+        {
+            std::lock_guard<std::mutex> lock(write_mutex);
+            auto it = part_streams.find(recv->tid);
+            if (it != part_streams.end()) {
+                it->second.flush();
+                it->second.close();
+                part_streams.erase(it);
+            }
+        }
+        bool ok = false;
+        Hash full_sha{};
+        try {
+            Sha256 hasher;
+            std::ifstream part(recv->part_path, std::ios::binary);
+            std::vector<char> buffer(1 << 20); // heap: writer stacks are small
+            while (part) {
+                part.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
+                const std::streamsize got = part.gcount();
+                if (got > 0)
+                    hasher.update(buffer.data(), static_cast<std::size_t>(got));
+            }
+            full_sha = hasher.finish();
+            const auto root = merkle_root(recv->chunk_hashes);
+            ok = hash_first_u64(full_sha) == recv->tid && root == recv->root;
+        } catch (...) {
+            ok = false;
+        }
+        Bytes done_payload;
+        put_u64(done_payload, recv->tid);
+        done_payload.push_back(ok ? 1 : 0);
+        send_control(5, done_payload);
+        if (ok) {
+            std::error_code ec;
+            std::filesystem::rename(recv->part_path, recv->final_path, ec);
+            if (!ec)
+                std::filesystem::remove(recv->state_path, ec);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                receives.erase(recv->tid);
+            }
+            if (cb.on_complete)
+                cb.on_complete(recv->tid, recv->final_path.string(), to_hex(full_sha));
+        } else if (cb.on_error) {
+            cb.on_error(recv->tid, "final integrity verification failed");
+        }
+    }
+
+    void writer_loop() {
+        while (!stopping.load()) {
+            WriteJob job;
+            {
+                std::unique_lock<std::mutex> lock(write_mutex);
+                write_cv.wait(lock, [&] { return stopping.load() || !write_queue.empty(); });
+                if (stopping.load())
+                    return;
+                job = std::move(write_queue.front());
+                write_queue.pop_front();
+                write_queue_bytes -= job.data.size();
+            }
+            write_space_cv.notify_all();
+            std::shared_ptr<RecvTransfer> recv;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = receives.find(job.tid);
+                if (it != receives.end())
+                    recv = it->second;
+            }
+            if (!recv || recv->cancelled)
+                continue;
+            std::ofstream &part = part_streams[job.tid];
+            if (!part.is_open())
+                part.open(recv->part_path, std::ios::binary | std::ios::in | std::ios::out);
+            if (!part)
+                continue;
+            part.seekp(static_cast<std::streamoff>(job.chunk_index * recv->chunk_size));
+            part.write(reinterpret_cast<const char *>(job.data.data()),
+                       static_cast<std::streamsize>(job.data.size()));
+            part.flush();
+            if (!part)
+                continue;
+            bool finished = false;
+            double speed = 0;
+            std::uint64_t verified = 0;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!bitmap_get(recv->bitmap, job.chunk_index)) {
+                    bitmap_set(recv->bitmap, job.chunk_index);
+                    recv->verified_bytes += job.data.size();
+                }
+                persist_state(recv);
+                verified = recv->verified_bytes;
+                bool init = recv->last_progress_time != Clock::time_point{};
+                speed = sample_speed(recv->last_progress_time, recv->last_progress_bytes,
+                                     recv->speed_bps, init, verified);
+                finished = verified >= recv->total && recv->chunk_count > 0;
+            }
+            if (cb.on_progress)
+                cb.on_progress(job.tid, verified, recv->total, speed);
+            {
+                Bytes payload;
+                put_u64(payload, job.tid);
+                put_u64(payload, verified);
+                send_control(4, payload); // PROGRESS (sender-side reporting)
+            }
+            if (finished)
+                finalize_receive(recv);
+        }
+    }
+
+    void report_send_error(const std::shared_ptr<SendTransfer> &send, const std::string &message) {
+        bool first = false;
+        {
+            std::lock_guard<std::mutex> lock(send->mutex);
+            if (!send->reported) {
+                send->reported = true;
+                first = true;
+            }
+        }
+        if (first && cb.on_error)
+            cb.on_error(send->tid, message);
+    }
+
+    void run_sender(std::shared_ptr<SendTransfer> send) {
+        {
+            std::unique_lock<std::mutex> lock(send->mutex);
+            const bool ready = send->cv.wait_for(lock, std::chrono::seconds(30), [&] {
+                return send->resume_received || send->done || send->failed || send->cancelled.load() ||
+                       stopping.load();
+            });
+            if (!ready && !send->resume_received && !send->done) {
+                lock.unlock();
+                report_send_error(send, "timed out waiting for resume bitmap");
+                erase_sender(send);
+                return;
+            }
+            if (send->done) {
+                // DONE arrived before/without RESUME_BITMAP (empty file, or a
+                // fully-resumed transfer): on_complete already fired.
+                lock.unlock();
+                erase_sender(send);
+                return;
+            }
+            if (send->cancelled.load() || stopping.load()) {
+                lock.unlock();
+                erase_sender(send);
+                return;
+            }
+            if (send->failed) {
+                lock.unlock();
+                erase_sender(send);
+                return;
+            }
+        }
+        std::ifstream file(send->path, std::ios::binary);
+        if (!file) {
+            report_send_error(send, "cannot open source file");
+            erase_sender(send);
+            return;
+        }
+        auto send_chunk = [&](std::uint64_t index) -> bool {
+            const std::uint64_t offset = index * send->chunk_size;
+            const std::size_t len = static_cast<std::size_t>(
+                std::min<std::uint64_t>(send->chunk_size, send->total - offset));
+            Bytes framed;
+            framed.resize(kChunkHeaderSize);
+            std::memcpy(framed.data(), kChunkMagic, 4);
+            std::uint8_t *p = framed.data() + 4;
+            for (int shift = 56; shift >= 0; shift -= 8)
+                *p++ = static_cast<std::uint8_t>(send->tid >> shift);
+            for (int shift = 56; shift >= 0; shift -= 8)
+                *p++ = static_cast<std::uint8_t>(index >> shift);
+            put_u32_at(p, static_cast<std::uint32_t>(len));
+            p += 4;
+            const Hash &hash = send->chunk_hashes[static_cast<std::size_t>(index)];
+            std::memcpy(p, hash.data(), hash.size());
+            file.seekg(static_cast<std::streamoff>(offset));
+            const std::size_t header_size = framed.size();
+            framed.resize(header_size + len);
+            file.read(reinterpret_cast<char *>(framed.data() + header_size),
+                      static_cast<std::streamsize>(len));
+            if (static_cast<std::size_t>(file.gcount()) != len)
+                return false;
+            const std::uint32_t app_stream = next_app_stream_++;
+            while (!session.stream_write(app_stream, framed)) {
+                if (send->cancelled || stopping.load())
+                    return false;
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            (void)session.stream_close(app_stream);
+            return true;
+        };
+        for (std::uint64_t index = 0; index < send->chunk_hashes.size(); ++index) {
+            bool have = false;
+            {
+                std::lock_guard<std::mutex> lock(send->mutex);
+                have = bitmap_get(send->have_bitmap, index);
+                if (send->cancelled)
+                    return erase_sender(send);
+            }
+            if (have)
+                continue;
+            if (!send_chunk(index)) {
+                report_send_error(send, "failed to read/send chunk");
+                return erase_sender(send);
+            }
+        }
+        // Wait for DONE, resending any NACKed chunks.
+        for (;;) {
+            std::set<std::uint64_t> nacks;
+            {
+                std::unique_lock<std::mutex> lock(send->mutex);
+                if (send->done || send->failed || send->cancelled || stopping.load())
+                    break;
+                send->cv.wait_for(lock, std::chrono::milliseconds(200));
+                nacks.swap(send->nacks);
+                if (send->cancelled || stopping.load())
+                    break;
+            }
+            for (const std::uint64_t index : nacks) {
+                if (!send_chunk(index)) {
+                    report_send_error(send, "failed to resend chunk");
+                    return erase_sender(send);
+                }
+            }
+        }
+        erase_sender(send);
+    }
+
+    void erase_sender(const std::shared_ptr<SendTransfer> &send) {
+        std::lock_guard<std::mutex> lock(mutex);
+        auto it = sends.find(send->tid);
+        if (it != sends.end() && it->second == send)
+            sends.erase(it);
+    }
+
+    void dispatch_control(const Bytes &frame) {
+        Reader r{frame.data(), frame.size()};
+        const std::uint8_t type = r.u8();
+        switch (type) {
+        case 1: { // OFFER
+            RecvOffer offer;
+            offer.tid = r.u64();
+            offer.total = r.u64();
+            offer.chunk_size = r.u32();
+            offer.chunk_count = r.u64();
+            offer.root = r.hash();
+            const std::uint16_t name_len = r.u16();
+            const Bytes name_bytes = r.bytes(name_len);
+            offer.name.assign(reinterpret_cast<const char *>(name_bytes.data()), name_bytes.size());
+            if (offer.chunk_size == 0 || offer.chunk_size > kMaxChunkSize)
+                return;
+            const std::uint64_t expected_count =
+                offer.total == 0 ? 0 : (offer.total + offer.chunk_size - 1) / offer.chunk_size;
+            if (expected_count != offer.chunk_count)
+                return;
+            offer.chunk_hashes.reserve(static_cast<std::size_t>(offer.chunk_count));
+            for (std::uint64_t i = 0; i < offer.chunk_count; ++i)
+                offer.chunk_hashes.push_back(r.hash());
+            r.done();
+            handle_offer(offer);
+            break;
+        }
+        case 2: { // RESUME_BITMAP
+            const std::uint64_t tid = r.u64();
+            const Bytes bitmap = r.bytes(frame.size() - r.pos);
+            std::shared_ptr<SendTransfer> send;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = sends.find(tid);
+                if (it != sends.end())
+                    send = it->second;
+            }
+            if (send) {
+                std::lock_guard<std::mutex> lock(send->mutex);
+                send->have_bitmap = bitmap;
+                send->resume_received = true;
+                send->cv.notify_all();
+            }
+            break;
+        }
+        case 3: { // REJECT
+            const std::uint64_t tid = r.u64();
+            std::shared_ptr<SendTransfer> send;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = sends.find(tid);
+                if (it != sends.end())
+                    send = it->second;
+            }
+            if (send) {
+                {
+                    std::lock_guard<std::mutex> lock(send->mutex);
+                    send->failed = true;
+                    send->cv.notify_all();
+                }
+                report_send_error(send, "transfer rejected by peer");
+            }
+            break;
+        }
+        case 4: { // PROGRESS
+            const std::uint64_t tid = r.u64();
+            const std::uint64_t verified = r.u64();
+            std::shared_ptr<SendTransfer> send;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = sends.find(tid);
+                if (it != sends.end())
+                    send = it->second;
+            }
+            if (send && cb.on_progress) {
+                double speed = 0;
+                {
+                    std::lock_guard<std::mutex> lock(send->mutex);
+                    bool init = send->last_progress_time != Clock::time_point{};
+                    speed = sample_speed(send->last_progress_time, send->last_progress_bytes,
+                                         send->speed_bps, init, verified);
+                }
+                cb.on_progress(tid, verified, send->total, speed);
+            }
+            break;
+        }
+        case 5: { // DONE
+            const std::uint64_t tid = r.u64();
+            const std::uint8_t ok = r.u8();
+            std::shared_ptr<SendTransfer> send;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = sends.find(tid);
+                if (it != sends.end())
+                    send = it->second;
+            }
+            if (send) {
+                {
+                    std::lock_guard<std::mutex> lock(send->mutex);
+                    send->done = ok != 0;
+                    send->failed = ok == 0;
+                    send->cv.notify_all();
+                }
+                if (ok) {
+                    if (cb.on_complete)
+                        cb.on_complete(tid, send->path, to_hex(send->full_sha));
+                } else {
+                    report_send_error(send, "receiver reported transfer failure");
+                }
+            }
+            break;
+        }
+        case 6: { // NACK
+            const std::uint64_t tid = r.u64();
+            const std::uint64_t index = r.u64();
+            std::shared_ptr<SendTransfer> send;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto it = sends.find(tid);
+                if (it != sends.end())
+                    send = it->second;
+            }
+            if (send) {
+                std::lock_guard<std::mutex> lock(send->mutex);
+                send->nacks.insert(index);
+                send->cv.notify_all();
+            }
+            break;
+        }
+        case 7: { // CANCEL
+            const std::uint64_t tid = r.u64();
+            std::shared_ptr<SendTransfer> send;
+            std::shared_ptr<RecvTransfer> recv;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto sit = sends.find(tid);
+                if (sit != sends.end())
+                    send = sit->second;
+                auto rit = receives.find(tid);
+                if (rit != receives.end())
+                    recv = rit->second;
+            }
+            if (send) {
+                {
+                    std::lock_guard<std::mutex> lock(send->mutex);
+                    send->cancelled = true;
+                    send->cv.notify_all();
+                }
+                report_send_error(send, "transfer cancelled");
+            }
+            if (recv) {
+                recv->cancelled = true;
+                if (cb.on_error)
+                    cb.on_error(tid, "transfer cancelled by peer");
+            }
+            break;
+        }
+        default:
+            break;
+        }
+    }
+
+};
+
+TransferManager::TransferManager(Session &session, TransferConfig config, TransferCallbacks callbacks)
+    : impl_(std::make_unique<Impl>(session, std::move(config), std::move(callbacks))) {}
+
+TransferManager::~TransferManager() = default;
+
+std::uint64_t TransferManager::send_file(const std::string &path) {
+    const std::uint32_t chunk_size = impl_->config.chunk_size;
+    if (chunk_size == 0 || chunk_size > kMaxChunkSize) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(0, "invalid chunk size");
+        return 0;
+    }
+    std::ifstream file(path, std::ios::binary);
+    if (!file) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(0, "cannot open source file: " + path);
+        return 0;
+    }
+    file.seekg(0, std::ios::end);
+    const std::streampos end_pos = file.tellg();
+    if (end_pos < 0) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(0, "cannot determine source file size: " + path);
+        return 0;
+    }
+    const std::uint64_t total = static_cast<std::uint64_t>(end_pos);
+    file.seekg(0);
+    Sha256 full;
+    std::vector<Hash> hashes;
+    std::vector<std::uint8_t> buffer(chunk_size);
+    while (file) {
+        file.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(chunk_size));
+        const std::streamsize got = file.gcount();
+        if (got <= 0)
+            break;
+        full.update(buffer.data(), static_cast<std::size_t>(got));
+        hashes.push_back(sha256_of(buffer.data(), static_cast<std::size_t>(got)));
+        if (static_cast<std::size_t>(got) < chunk_size)
+            break;
+    }
+    const Hash full_sha = full.finish();
+    const std::uint64_t tid = hash_first_u64(full_sha);
+    const std::string name = std::filesystem::path(path).filename().string();
+    if (name.size() > 512) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(tid, "file name too long");
+        return 0;
+    }
+    if (name.empty()) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(tid, "invalid file name");
+        return 0;
+    }
+    if (impl_->session.selected_path() == "relay" && !impl_->config.allow_relay_bulk) {
+        std::uint64_t limit = impl_->config.relay_limit_bytes;
+        if (limit == 0)
+            limit = impl_->session.sdk_config().max_relay_bytes;
+        if (limit != 0 && total > limit) {
+            if (impl_->cb.on_error)
+                impl_->cb.on_error(tid, "relay path byte budget exceeded; refusing bulk transfer");
+            return 0;
+        }
+    }
+    auto send = std::make_shared<Impl::SendTransfer>();
+    send->tid = tid;
+    send->path = path;
+    send->total = total;
+    send->chunk_size = chunk_size;
+    send->chunk_hashes = hashes;
+    send->root = merkle_root(hashes);
+    send->full_sha = full_sha;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->sends[tid] = send;
+    }
+    Bytes payload;
+    put_u64(payload, tid);
+    put_u64(payload, total);
+    put_u32(payload, chunk_size);
+    put_u64(payload, hashes.size());
+    payload.insert(payload.end(), send->root.begin(), send->root.end());
+    put_u16(payload, static_cast<std::uint16_t>(name.size()));
+    payload.insert(payload.end(), name.begin(), name.end());
+    for (const auto &h : hashes)
+        payload.insert(payload.end(), h.begin(), h.end());
+    impl_->send_control(1, payload);
+    std::thread worker([this, send] { impl_->run_sender(send); });
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        impl_->sender_threads[tid] = std::move(worker);
+    }
+    return tid;
+}
+
+void TransferManager::cancel(std::uint64_t transfer_id) {
+    std::shared_ptr<Impl::SendTransfer> send;
+    std::shared_ptr<Impl::RecvTransfer> recv;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        auto sit = impl_->sends.find(transfer_id);
+        if (sit != impl_->sends.end())
+            send = sit->second;
+        auto rit = impl_->receives.find(transfer_id);
+        if (rit != impl_->receives.end())
+            recv = rit->second;
+    }
+    if (send) {
+        {
+            std::lock_guard<std::mutex> lock(send->mutex);
+            send->cancelled = true;
+            send->cv.notify_all();
+        }
+        Bytes payload;
+        put_u64(payload, transfer_id);
+        impl_->send_control(7, payload);
+        impl_->report_send_error(send, "cancelled");
+    }
+    if (recv) {
+        recv->cancelled = true;
+        Bytes payload;
+        put_u64(payload, transfer_id);
+        impl_->send_control(7, payload); // tell the sender, if any
+    }
+}
+
+} // namespace p2p

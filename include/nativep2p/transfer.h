@@ -1,0 +1,46 @@
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+#include "nativep2p.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+// GB-scale reliable file transfer over an np2p engine (legacy or QUIC data
+// plane). Create after np2p_engine_create (before or after engine start);
+// destroy the transfer before destroying the engine. Callbacks fire on
+// engine/session threads: do not block them and do not destroy the transfer
+// or engine from inside a callback.
+typedef struct np2p_transfer np2p_transfer_t;
+
+typedef struct {
+    const char *save_dir;          // required for receiving; NULL = send-only peer rejects offers
+    uint32_t chunk_size;           // 0 = default (4 MiB); max 16 MiB
+    uint64_t relay_limit_bytes;    // 0 = fall back to engine max_relay_bytes
+    int allow_relay_bulk;          // nonzero permits bulk sends on relay paths
+    // Return nonzero to accept an incoming offer; NULL accepts all offers.
+    int (*on_offer)(void *user, uint64_t transfer_id, const char *name, uint64_t total_size,
+                    uint32_t chunk_size, uint64_t chunk_count, const char *merkle_root_hex,
+                    uint64_t resume_from_bytes);
+    void (*on_progress)(void *user, uint64_t transfer_id, uint64_t done_bytes, uint64_t total_bytes,
+                        double speed_bps);
+    void (*on_complete)(void *user, uint64_t transfer_id, const char *path, const char *sha256_hex);
+    void (*on_error)(void *user, uint64_t transfer_id, const char *error);
+    void *user;
+} np2p_transfer_config_t;
+
+np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer_config_t *config);
+// NULL on error (np2p_last_error() describes it). Creating a second transfer
+// on the same engine replaces (destroys) the previous one.
+void np2p_transfer_destroy(np2p_transfer_t *transfer);
+// Returns the transfer id (nonzero) or 0 on error. Hashing the file happens
+// synchronously before the background send starts.
+uint64_t np2p_transfer_send_file(np2p_transfer_t *transfer, const char *file_path);
+// 0 ok, -1 on error.
+int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id);
+
+#ifdef __cplusplus
+}
+#endif

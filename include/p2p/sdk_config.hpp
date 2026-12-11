@@ -26,6 +26,11 @@ enum class PredictionMode { Off, Balanced, Aggressive };
 enum class RelayMode { Off, ManagedTurn, SelfHostedTurn, WssRelay, RelayRequired };
 enum class ManagedTurnProvider { Cloudflare, Twilio, Custom };
 enum class TransportMode { Datagram, ReliableStream };
+// Data plane selection. Auto negotiates quic-v1 when both peers support it
+// (via the authenticated channel-0 capability frame) and falls back to the
+// legacy SessionCipher stream otherwise; QuicV1 requires QUIC support.
+enum class DataPlaneMode { Auto, LegacyV1, QuicV1 };
+enum class QuicCcAlgo { Bbr, Cubic, Reno };
 enum class SignalingMode { NetworkBroker, ManualCode, LanDiscovery };
 enum class IdentityMode { PskShared, X25519Identity };
 enum class SdkPreset {
@@ -43,6 +48,7 @@ std::string to_string(TraversalStep step);
 std::string to_string(SdkPreset preset);
 std::string to_string(RelayMode mode);
 std::string to_string(PredictionMode mode);
+std::string to_string(DataPlaneMode mode);
 
 // Ephemeral TURN credentials. Long-term TURN secrets must never be embedded in
 // an application; this is filled by the host app / operator credential service.
@@ -79,6 +85,13 @@ struct SdkConfig {
     bool allow_aggressive_prediction = false;
 
     RelayMode relay_mode = RelayMode::Off;
+    DataPlaneMode data_plane_mode = DataPlaneMode::Auto;
+    std::uint64_t quic_max_stream_window_bytes = 32u * 1024 * 1024;
+    std::uint64_t quic_max_conn_window_bytes = 32u * 1024 * 1024;
+    QuicCcAlgo quic_cc_algo = QuicCcAlgo::Bbr;
+    // Explicit opt-in allowing bulk transfers over relayed paths (the
+    // transfer layer otherwise refuses large files on relay paths).
+    bool allow_relay_bulk = false;
     ManagedTurnProvider managed_turn_provider = ManagedTurnProvider::Cloudflare;
     std::string managed_turn_host;
     std::uint16_t managed_turn_port = 3478;

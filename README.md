@@ -4,7 +4,7 @@ NativeP2P 是自主研发的 C++ P2P 连接组件，基于标准协议和开源�
 
 ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libjuice；TLS 与密码算法来自 OpenSSL。依赖来源、修改范围和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
-当前版本为 `0.2.1`（正式发布见 GitHub Releases），CMake 项目名为 `native_p2p`，采用 C++17；项目自有代码为 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
+当前版本为 `0.3.0`（正式发布见 GitHub Releases），CMake 项目名为 `native_p2p`，采用 C++17；项目自有代码为 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
 
 ## 能力与程序
 
@@ -18,6 +18,8 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 | 分轮取消 | 直连可写或会话退出时使 epoch 失效，停止后续预测候选注入 |
 | 强制中继 | `--relay-only` 在 ICE pair 创建层要求本地候选为 relay |
 | 消息保护 | 房间 PSK、HMAC hello、双随机 nonce、HKDF、AES-256-GCM、64 包重放窗口 |
+| QUIC 数据面 | ngtcp2 + OpenSSL 3.6.3（BBR/CUBIC/Reno、PLPMTUD、流控），Channel 0 交换临时证书指纹双向钉扎；`Auto` 协商、旧端回退 Stream v1 |
+| 大文件传输 | `p2p_transfer`：控制流 + 4 MiB 分块 + SHA-256/Merkle + `.np2p.part/.state` 断点续传 + 异步写盘；C++ API、C ABI 与 `p2p_sdk_demo --send-file/--recv-dir` |
 | 示例收尾 | 默认双方各完成 5 轮加密 Ping/Echo，再通过信令交换 F/A 确认 |
 
 构建后程序位于 `build/bin/`，Windows 文件带 `.exe` 后缀：
@@ -115,10 +117,15 @@ Mac（导入 OFFER，生成 ANSWER）：
 面向宿主应用的分发形态在 [公众 SDK 设计](docs/public-sdk-design.md)：`SdkConfig`
 或命名预置（`--preset free-direct|free-direct-norelay|manual-noserver|lan-only|privacy-own|relay-required|aggressive-punch|public-beta`）
 切换打洞漏斗（LAN 发现、IPv6、NAT-PMP/UPnP、免费 STUN 池、同 socket 预测、ICE-TCP 预留、TURN/信令中继兜底）
-与传输模式（Datagram/可靠 Stream）。嵌入接口为 C++ `p2p::Session`
+与传输模式（Datagram/可靠 Stream/QUIC 数据面）。嵌入接口为 C++ `p2p::Session`
 （`include/p2p/session.hpp`）与等价 C ABI（`include/nativep2p/nativep2p.h`，
 桌面/移动共用），Android(JNI/Java)、iOS(Swift) 绑定源码见 `platform/`；
-演示程序 `p2p_sdk_demo` 可独立跑通配对与回声。身份支持 PSK（v1）与
+大文件传输在 C++ `p2p::TransferManager`（`include/p2p/transfer.hpp`）与
+C ABI（`include/nativep2p/transfer.h`，全平台可用；Java/Swift 便利包装待补）；
+演示程序 `p2p_sdk_demo` 可独立跑通配对与回声，并可用
+`--send-file/--recv-dir/--chunk-size/--allow-relay-bulk` 联调文件传输（断点续传、
+中继大文件默认拒绝）。本机环回实测（64 MiB 文件）：稳态约 55 MB/s，含建连与
+发送端哈希全程约 19 MB/s；真实千兆链路未测，不宣称跑满千兆。身份支持 PSK（v1）与
 X25519+Ed25519+SAS（v2，`public-beta` 预置）；托管 TURN 走短时凭据拉取
 （`fetch_turn_credentials` + `scripts/turn_credential_issuer.py`，coturn/Cloudflare 两分支），
 长期密钥不内置。免费方案测试矩阵：`scripts/test_free_schemes.py`（离线默认，`--external` 加测公共 STUN）

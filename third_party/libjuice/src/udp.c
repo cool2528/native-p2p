@@ -78,8 +78,15 @@ static socket_t create_socket_for_addrinfo(const udp_socket_config_t *config,
 #endif
 #endif
 
-	// Set buffer size up to 1 MiB for performance
-	const sockopt_t buffer_size = 1 * 1024 * 1024;
+	// Buffer size: config override (local extension), clamped, else 1 MiB.
+	sockopt_t buffer_size = 1 * 1024 * 1024;
+	if (config->buffer_bytes > 0) {
+		buffer_size = config->buffer_bytes;
+		if (buffer_size < 64 * 1024)
+			buffer_size = 64 * 1024;
+		if (buffer_size > 64 * 1024 * 1024)
+			buffer_size = 64 * 1024 * 1024;
+	}
 	setsockopt(sock, SOL_SOCKET, SO_RCVBUF, (const char *)&buffer_size, sizeof(buffer_size));
 	setsockopt(sock, SOL_SOCKET, SO_SNDBUF, (const char *)&buffer_size, sizeof(buffer_size));
 

@@ -1,4 +1,5 @@
 #include "p2p/session.hpp"
+#include "p2p/transfer.hpp"
 #include "p2p/util.hpp"
 #include <atomic>
 #include <chrono>
@@ -26,7 +27,11 @@ void help() {
            "  --expect TEXT            succeed when a datagram equals TEXT (or echo:TEXT form)\n"
            "  --echo                   echo received datagrams back as echo:<data>\n"
            "  --exit-after-echo        exit successfully after echoing one datagram\n"
-           "  --bind IP --timeout SECONDS (default 20)\n";
+           "  --bind IP --timeout SECONDS (default 20)\n"
+           "  --send-file PATH         send a file once connected (transfer layer; resumable)\n"
+           "  --recv-dir DIR           save received files under DIR (.np2p.part/.state resume)\n"
+           "  --chunk-size BYTES       transfer chunk size, default 4194304 (max 16777216)\n"
+           "  --allow-relay-bulk       permit bulk sends on relay paths (default: refuse over budget)\n";
 }
 std::array<std::uint8_t, 32> hex32(const std::string &text) {
     const auto key = key_from_hex(text);
@@ -44,7 +49,8 @@ int main(int argc, char **argv) {
                        "--identity-seed-env", "--peer-identity-env", "--lan-target", "--stun",
                        "--turn", "--turn-user-env", "--turn-pass-env", "--turn-issuer",
                        "--fetch-only", "--message", "--expect", "--echo", "--exit-after-echo",
-                       "--bind", "--timeout"});
+                       "--bind", "--timeout", "--send-file", "--recv-dir", "--chunk-size",
+                       "--allow-relay-bulk"});
         if (args.has("--help")) {
             help();
             return 0;
@@ -155,20 +161,80 @@ int main(int argc, char **argv) {
             }
         };
         session = std::make_unique<Session>(std::move(cfg), std::move(cb));
+        const bool transfer_mode = args.has("--send-file") || args.has("--recv-dir");
+        std::atomic<int> transfer_completed{0};
+        std::atomic<int> transfer_errors{0};
+        std::unique_ptr<TransferManager> transfer;
+        if (transfer_mode) {
+            TransferConfig tcfg;
+            tcfg.save_dir = args.get("--recv-dir");
+            if (args.has("--chunk-size"))
+                tcfg.chunk_size =
+                    static_cast<std::uint32_t>(integer(args.get("--chunk-size"), 1024, 16 * 1024 * 1024));
+            tcfg.allow_relay_bulk = args.has("--allow-relay-bulk");
+            TransferCallbacks tcb;
+            tcb.on_offer = [](const TransferMeta &meta) {
+                event("transfer_offer", "\"transfer_id\":" + std::to_string(meta.transfer_id) +
+                                            ",\"name\":" + json_string(meta.name) +
+                                            ",\"total_size\":" + std::to_string(meta.total_size) +
+                                            ",\"chunk_count\":" + std::to_string(meta.chunk_count) +
+                                            ",\"resume_from_bytes\":" +
+                                            std::to_string(meta.resume_from_bytes));
+                return true;
+            };
+            tcb.on_progress = [](std::uint64_t tid, std::uint64_t done, std::uint64_t total, double speed) {
+                event("transfer_progress", "\"transfer_id\":" + std::to_string(tid) +
+                                               ",\"done_bytes\":" + std::to_string(done) +
+                                               ",\"total_bytes\":" + std::to_string(total) +
+                                               ",\"speed_bps\":" + std::to_string(static_cast<long long>(speed)));
+            };
+            tcb.on_complete = [&](std::uint64_t tid, const std::string &path, const std::string &sha) {
+                ++transfer_completed;
+                event("transfer_complete", "\"transfer_id\":" + std::to_string(tid) +
+                                               ",\"path\":" + json_string(path) +
+                                               ",\"sha256\":" + json_string(sha));
+            };
+            tcb.on_error = [&](std::uint64_t tid, const std::string &error) {
+                ++transfer_errors;
+                event("transfer_error", "\"transfer_id\":" + std::to_string(tid) +
+                                            ",\"error\":" + json_string(error));
+            };
+            transfer = std::make_unique<TransferManager>(*session, std::move(tcfg), std::move(tcb));
+        }
         session->start();
         const Bytes message_text = [&] {
             const std::string text = args.get("--message", "hello-sdk");
             return Bytes(text.begin(), text.end());
         }();
         bool sent = false;
+        bool file_started = false;
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::seconds(integer(args.get("--timeout", "20"), 3, 300));
         bool success = false;
         while (std::chrono::steady_clock::now() < deadline) {
+            if (transfer_mode && transfer_errors.load() > 0 && transfer_completed.load() == 0)
+                break;
             if (failed.load())
                 break;
-            if (session->connected() && !sent && !args.has("--echo")) {
+            if (session->connected() && !sent && !args.has("--echo") && !transfer_mode) {
                 sent = session->send_datagram(message_text);
+            }
+            if (transfer_mode && session->connected() && !file_started && args.has("--send-file")) {
+                file_started = true;
+                const std::uint64_t tid = transfer->send_file(args.get("--send-file"));
+                event("transfer_started", "\"transfer_id\":" + std::to_string(tid) +
+                                              ",\"file\":" + json_string(args.get("--send-file")) +
+                                              ",\"path\":" + json_string(session->selected_path()) +
+                                              ",\"data_plane\":" + json_string(session->diagnostics().data_plane));
+                if (tid == 0)
+                    break;
+            }
+            if (transfer_mode && transfer_completed.load() >= 1) {
+                // Grace period so the peer's DONE/ACK flight lands before exit:
+                // stopping immediately can drop still-queued outbound frames.
+                std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                success = true;
+                break;
             }
             if (args.has("--expect") && expect_ok.load()) {
                 success = true;
@@ -190,9 +256,13 @@ int main(int argc, char **argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(25));
         }
         const std::string path = session->selected_path();
+        const std::string data_plane = session->diagnostics().data_plane;
+        transfer.reset();
         session->stop();
         std::cout << "{\"status\":" << json_string(success ? "PASS" : "FAIL")
-                  << ",\"path\":" << json_string(path) << ",\"received\":" << received.load()
+                  << ",\"path\":" << json_string(path) << ",\"data_plane\":" << json_string(data_plane)
+                  << ",\"transfers_completed\":" << transfer_completed.load()
+                  << ",\"transfer_errors\":" << transfer_errors.load() << ",\"received\":" << received.load()
                   << ",\"echoed\":" << echoed.load() << "}" << std::endl;
         return success ? 0 : 2;
     } catch (const std::exception &e) {

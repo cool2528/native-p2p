@@ -99,6 +99,7 @@ juice_agent_t *agent_create(const juice_config_t *config) {
 	agent->config.bind_address = alloc_string_copy(config->bind_address, &alloc_failed);
 	agent->config.local_port_range_begin = config->local_port_range_begin;
 	agent->config.local_port_range_end = config->local_port_range_end;
+	agent->config.udp_buffer_bytes = config->udp_buffer_bytes;
 	agent->config.cb_state_changed = config->cb_state_changed;
 	agent->config.cb_candidate = config->cb_candidate;
 	agent->config.cb_gathering_done = config->cb_gathering_done;
@@ -231,6 +232,7 @@ int agent_gather_candidates(juice_agent_t *agent) {
 	socket_config.bind_address = agent->config.bind_address;
 	socket_config.port_begin = agent->config.local_port_range_begin;
 	socket_config.port_end = agent->config.local_port_range_end;
+	socket_config.buffer_bytes = agent->config.udp_buffer_bytes;
 
 	if (conn_create(agent, &socket_config)) {
 		JLOG_FATAL("Connection creation for agent failed");

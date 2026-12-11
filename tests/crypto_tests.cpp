@@ -71,7 +71,7 @@ int run_crypto_tests() {
     check(threw, "malformed key accepted");
     threw = false;
     try {
-        (void)offer.seal(1, Bytes(1001));
+        (void)offer.seal(1, Bytes(1401));
     } catch (const std::invalid_argument &) {
         threw = true;
     }

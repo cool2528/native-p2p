@@ -82,7 +82,7 @@ void done_cb(juice_agent_t*, void* user) noexcept {
 void recv_cb(juice_agent_t*, const char* data, std::size_t size, void* user) noexcept {
     auto& inbox = *static_cast<Inbox*>(user);
     try {
-        if (size > 1200) { inbox.overflow = true; return; }
+        if (size > 2048) { inbox.overflow = true; return; }
         Event e;
         e.kind = 'R';
         const auto* begin = reinterpret_cast<const std::uint8_t*>(data);

@@ -251,6 +251,8 @@ int run_session_tests() {
                   "reliable stream payload corrupted");
             check(answer_rec.error.empty(), "answer session error during stream test");
         }
+        check(wait_until([&] { return offer.diagnostics().data_plane == "quic-v1"; }, 5),
+              "stream did not run over QUIC data plane");
         offer.stop();
         answer.stop();
     }

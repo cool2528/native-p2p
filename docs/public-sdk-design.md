@@ -73,12 +73,16 @@ NativeP2P 核心库 (C++17)
 - **成本参考**：自建 coturn 在带宽包月型 VPS 上是固定成本（适合量大）；托管 TURN 按 GB 计费（Cloudflare 口径：首 1000GB/月与 SFU 共享免费，之后约 $0.05/GB；以官方价格页为准），适合起步零运维。上线前用 opt-in 遥测测出真实 relay 占比再定容量——手机+公司网占比会显著高于纯家庭宽带场景，IPv6/UPnP 的成败直接决定月账单。
 - **大文件提醒**：走中继传大文件既慢又贵；SDK 的 Stream API 应允许宿主在中继路径上主动限速或拒绝。
 
-## 6. 数据面：从 Ping/Echo 到传输库
+## 6. 数据面：从 Ping/Echo 到传输库（已落地：Stream v1 + QUIC v2 + 文件传输）
 
-现状只有示例短消息（Channel 1 明文上限 1000B）。SDK 分两层：
+SDK 数据面分三层，全部在 `Session` 之上按 app-stream 编号复用同一套 `stream_write/stream_close` 语义：
 
-1. **Datagram API（先行）**：在现有 `SessionCipher` 通道 1 之上直通收发，宿主自理可靠性。立刻能用，不挡路。
-2. **可靠有序 Stream（后续）**：在 AEAD 明文内做分片/ACK+SACK/重传定时器（RTT 自测）/窗口（约 256 包）/简单拥塞控制与 pacing，MTU 保守 1000B 明文以兼容 TURN 封装与移动网络低 MTU。TCP/WSS 路径上同一套记录格式换长度前缀承载，Stream 语义不变。文件续传/断点放宿主层基于 Stream 偏移实现，核心不做文件协议。
+1. **Datagram API**：在现有 `SessionCipher` 通道 1 之上直通收发，宿主自理可靠性。
+2. **可靠有序 Stream v1（legacy 回退）**：AEAD 明文内分片/ACK/重传/窗口+背压（`stream_queue_limit_bytes`）。Channel 1 明文上限已由 1000B 提升至 1400B。旧版对端或中继路径固定走此层。
+3. **QUIC 数据面 v2（`p2p_quic`，ngtcp2 + OpenSSL 3.6.3 主线 QUIC TLS）**：ICE 连通且双方在 Channel 0 通告能力后自动协商 `quic-v1`：每端生成临时 Ed25519 证书、经已认证加密的信令通道交换 SPKI SHA-256 指纹，QUIC TLS 1.3 mTLS 双向钉扎该指纹（信任根仍是既有 PSK/X25519+SAS），数据面单层 AEAD 取代双层加密。BBR/CUBIC/Reno 可选（`SdkConfig.quic_cc_algo`）、PLPMTUD、连接/流级流控、每 app-stream 独立 uni 流无队头阻塞；`DataPlaneMode {Auto, LegacyV1, QuicV1}` 控制。诊断暴露 `data_plane/cwnd_bytes/bytes_in_flight` 与 QUIC 平滑 RTT。分包 demux 以 legacy `NPP1` 前缀区分平面，已有流按平面钉扎不迁移。失败（握手前）回退 legacy；已连接后失败转为会话错误。
+4. **大文件传输（`p2p_transfer`，独立库不污染核心）**：流 0 控制协议（OFFER/RESUME_BITMAP/PROGRESS/DONE/CANCEL）+ 每 4 MiB 块一条数据流（块头含 tid/序号/长度/块 SHA-256）；OFFER 携带块哈希清单与 Merkle 根；接收端校验每块哈希后经专用写盘线程写入预分配的 `.np2p.part` 并持久化 `.np2p.state` 位图（32 MiB 有界写队列，满时反压网络线程，内存有界）；全部块落盘后全文件 SHA-256 校验并原子 rename。重建 Manager/Session 对同一 `save_dir` 再次 `send_file` 即跳过已验块续传（全块已落盘未收尾的情形直接完成）。发送前做中继守卫：relay 路径且超预算（`max_relay_bytes`/显式 `relay_limit_bytes`）时拒绝大文件（小程序兜底）。接口：C++ `TransferManager`（`include/p2p/transfer.hpp`）、C ABI（`include/nativep2p/transfer.h`，全平台）、`p2p_sdk_demo --send-file/--recv-dir`；原始流经嗅探转发宿主回调（流 0 为传输保留）。
+
+吞吐实测（本机环回，非千兆链路验证）：64 MiB 文件稳态约 55 MB/s，含建连与发送端哈希全程约 19 MB/s。未测真实千兆/跨网，不宣称跑满千兆。
 
 ## 7. 对现有代码的具体改造点
 
@@ -103,6 +107,8 @@ NativeP2P 核心库 (C++17)
 | 2 | LAN UDP 发现、IPv6 双栈收集、NAT-PMP/UPnP 映射（合成 host 候选，无需 fork）、网络变化以新建 Session 重配对；Android JNI/Java + iOS Swift 绑定 | ✅ 源码落地（Android TU/Java 本地验证；`.so` 全量构建需 OpenSSL-Android，iOS 需 Mac/Xcode，见 §12） |
 | 3 | 公司网兜底：TLS 信令中继（443+CONNECT 代理，复用加密记录格式）；ICE-TCP passive/SO fork | 🔶 中继已落地；ICE-TCP fork 未做（上游无监听被动模式，属独立 fork 工程） |
 | 4 | 可靠 Stream（分片/SACK/自适应重传，简单拥塞窗口）+ 协议 v2 身份（X25519+Ed25519+SAS）与 PFS | ✅ 已落地（完整拥塞控制/BBR 未做，窗口+ pacing 为简化模型） |
+| 5 | QUIC 数据面 v2（ngtcp2 + OpenSSL 主线 QUIC TLS、PLPMTUD、BBR）+ 底层提速（cipher ctx 复用、MTU 放开、UDP 缓冲可配、Inbox 事件唤醒） | ✅ 已落地（见 §6；本机环回稳态约 55 MB/s，未做真实千兆/跨网验收） |
+| 6 | 大文件协议 `p2p_transfer`（4 MiB 分块、SHA-256/Merkle、断点位图、异步写盘、中继守卫）+ C ABI + 演示 CLI | ✅ 已落地（Java/Swift 便利包装待补，可直调 C ABI；restart 后需宿主重新发起 `send_file` 触发 RESUME_BITMAP） |
 
 持续项：真实 NAT 矩阵测试（家庭对称路由器、运营商 CGNAT 真机SIM、企业代理环境、IPv6-only）+ opt-in 成功率看板；对现有 11 项集成/7 项 STUN/9 项手动的回归保持全绿，新场景以脚本化 fixture 扩充。
 
@@ -128,7 +134,7 @@ NativeP2P 核心库 (C++17)
 | `aggressive-punch` | 网络 broker | 内置免费池 | aggressive（需显式 ack） | 关 |
 | `public-beta` | 网络 broker | 内置免费池 | balanced | 托管 TURN + X25519 身份（Session 支持，`p2p_peer` 拒绝） |
 
-结构校验（`validate_sdk_config`）：预测预算范围、STUN 池去重/上限 16、隐私模式拒绝内置第三方端点、任何中继模式都要求凭据回调存在；能力校验（`ensure_sdk_engine_supported`）：LAN 发现、UPnP/PCP、ICE-TCP、WSS 中继、可靠 Stream、X25519 身份在对应阶段落地前被明确拒绝。STUN 采样目的地由 `resolve_stun_pool` 解析为去重后的数字端点（解析失败容忍单个提供商，整池失败才报错）。
+结构校验（`validate_sdk_config`）：预测预算范围、STUN 池去重/上限 16、隐私模式拒绝内置第三方端点、任何中继模式都要求凭据回调存在、QUIC 窗口范围与 CC 算法；能力校验（`ensure_sdk_engine_supported`）：目前仅 `ice_tcp` 未落地而被明确拒绝，其余（LAN 发现、UPnP/PCP、WSS 中继、可靠 Stream、X25519 身份、QUIC 数据面）均已由引擎支持。STUN 采样目的地由 `resolve_stun_pool` 解析为去重后的数字端点（解析失败容忍单个提供商，整池失败才报错）。
 
 ## 11. 免费方案测试矩阵（`scripts/test_free_schemes.py`）
 
@@ -153,6 +159,8 @@ P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_sec
 
 
 已在仓库内实现并回归验证：SDK 配置/预置切换、`Session` 引擎（信令/LAN 两种 rendezvous、PSK 与 X25519 两种身份、预测调度、NAT-PMP/UPnP 映射候选、TURN 凭据注入、数据面信令中继兜底、Datagram + 可靠 Stream）、C ABI、poll 化 broker（短时 HMAC token、HELLO 限流）、托管 TURN 凭据拉取与签发参考服务（coturn auth-secret 与 Cloudflare 两分支）、Android Java/JNI 与 iOS Swift 绑定源码、`p2p_sdk_demo` 演示程序。
+
+v0.3.0 追加：QUIC 数据面（ngtcp2 vendored + OpenSSL 3.6.3，25% 丢包用例在 QUIC 上通过；本机环回 64 MiB 稳态约 55 MB/s）与 `p2p_transfer` 大文件协议（整包/空文件/原始流转发/中断续传/C ABI 五组新用例，Windows、Linux Release 与 Linux ASan 均通过，Android arm64 `.so` 交叉编译并导出新符号）。
 
 仍需真实环境验证（当前开发机不可达，非代码缺项）：
 

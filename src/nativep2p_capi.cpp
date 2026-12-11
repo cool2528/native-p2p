@@ -1,10 +1,12 @@
 #include "nativep2p/nativep2p.h"
+#include "nativep2p/transfer.h"
 
 #ifndef NATIVEP2P_CAPI_VERSION
-#define NATIVEP2P_CAPI_VERSION "0.2.0"
+#define NATIVEP2P_CAPI_VERSION "0.3.0"
 #endif
 
 #include "p2p/session.hpp"
+#include "p2p/transfer.hpp"
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -27,7 +29,14 @@ std::array<std::uint8_t, 32> parse_hex32(const char *text) {
 
 struct np2p_engine {
     std::unique_ptr<p2p::Session> session;
+    // Declared after session so it is destroyed first (it references it).
+    std::unique_ptr<p2p::TransferManager> transfer;
     np2p_config_t cfg; // shallow copy of function pointers + user (strings owned by SessionConfig)
+};
+
+struct np2p_transfer {
+    np2p_engine_t *engine = nullptr;
+    np2p_transfer_config_t cfg{};
 };
 
 extern "C" {
@@ -171,7 +180,10 @@ int np2p_diagnostics_json(np2p_engine_t *engine, char *buffer, size_t capacity) 
         ",\"path\":\"" + esc(d.path) + "\",\"ice_state\":\"" + esc(d.ice_state) +
         "\",\"selected_local\":\"" + esc(d.selected_local) + "\",\"selected_remote\":\"" +
         esc(d.selected_remote) + "\",\"nat_profile\":\"" + esc(d.nat_profile) +
-        "\",\"datagrams_sent\":" + std::to_string(d.datagrams_sent) +
+        "\",\"data_plane\":\"" + esc(d.data_plane) +
+        "\",\"cwnd_bytes\":" + std::to_string(d.data_plane.empty() ? 0 : d.cwnd_bytes) +
+        ",\"bytes_in_flight\":" + std::to_string(d.bytes_in_flight) +
+        ",\"datagrams_sent\":" + std::to_string(d.datagrams_sent) +
         ",\"datagrams_received\":" + std::to_string(d.datagrams_received) +
         ",\"stream_bytes_sent\":" + std::to_string(d.stream_bytes_sent) +
         ",\"stream_bytes_received\":" + std::to_string(d.stream_bytes_received) +
@@ -197,6 +209,7 @@ void np2p_engine_stop(np2p_engine_t *engine) {
 void np2p_engine_destroy(np2p_engine_t *engine) {
     if (!engine)
         return;
+    engine->transfer.reset(); // must precede the session it references
     if (engine->session)
         engine->session->stop();
     delete engine;
@@ -222,6 +235,89 @@ int np2p_stream_close(np2p_engine_t *engine, uint32_t stream_id) {
 
 int np2p_connected(np2p_engine_t *engine) {
     return engine && engine->session && engine->session->connected() ? 1 : 0;
+}
+
+np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer_config_t *config) {
+    if (!engine || !engine->session) {
+        fail_with("engine is null");
+        return nullptr;
+    }
+    if (engine->transfer) {
+        fail_with("a transfer manager is already attached to this engine");
+        return nullptr;
+    }
+    try {
+        auto transfer = std::make_unique<np2p_transfer>();
+        transfer->engine = engine;
+        if (config)
+            transfer->cfg = *config;
+        const np2p_transfer_config_t *tcfg = &transfer->cfg;
+        p2p::TransferConfig cfg;
+        if (tcfg->save_dir)
+            cfg.save_dir = tcfg->save_dir;
+        if (tcfg->chunk_size)
+            cfg.chunk_size = tcfg->chunk_size;
+        cfg.relay_limit_bytes = tcfg->relay_limit_bytes;
+        cfg.allow_relay_bulk = tcfg->allow_relay_bulk != 0;
+        // Forward raw (non-transfer) streams to the engine's own handlers.
+        np2p_engine *raw = engine;
+        if (raw->cfg.on_stream_data)
+            cfg.host_on_stream_data = [raw](std::uint32_t id, const p2p::Bytes &data) {
+                raw->cfg.on_stream_data(raw->cfg.user, id, data.data(), data.size());
+            };
+        if (raw->cfg.on_stream_eof)
+            cfg.host_on_stream_eof = [raw](std::uint32_t id) { raw->cfg.on_stream_eof(raw->cfg.user, id); };
+        p2p::TransferCallbacks cb;
+        np2p_transfer *raw_transfer = transfer.get();
+        if (tcfg->on_offer)
+            cb.on_offer = [raw_transfer](const p2p::TransferMeta &meta) {
+                return raw_transfer->cfg.on_offer(raw_transfer->cfg.user, meta.transfer_id, meta.name.c_str(),
+                                                  meta.total_size, meta.chunk_size, meta.chunk_count,
+                                                  meta.merkle_root_hex.c_str(), meta.resume_from_bytes) != 0;
+            };
+        if (tcfg->on_progress)
+            cb.on_progress = [raw_transfer](std::uint64_t tid, std::uint64_t done, std::uint64_t total,
+                                            double speed) {
+                raw_transfer->cfg.on_progress(raw_transfer->cfg.user, tid, done, total, speed);
+            };
+        if (tcfg->on_complete)
+            cb.on_complete = [raw_transfer](std::uint64_t tid, const std::string &path,
+                                            const std::string &sha256_hex) {
+                raw_transfer->cfg.on_complete(raw_transfer->cfg.user, tid, path.c_str(), sha256_hex.c_str());
+            };
+        if (tcfg->on_error)
+            cb.on_error = [raw_transfer](std::uint64_t tid, const std::string &error) {
+                raw_transfer->cfg.on_error(raw_transfer->cfg.user, tid, error.c_str());
+            };
+        engine->transfer = std::make_unique<p2p::TransferManager>(*engine->session, std::move(cfg), std::move(cb));
+        return transfer.release();
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return nullptr;
+    }
+}
+
+void np2p_transfer_destroy(np2p_transfer_t *transfer) {
+    if (!transfer)
+        return;
+    if (transfer->engine)
+        transfer->engine->transfer.reset();
+    delete transfer;
+}
+
+uint64_t np2p_transfer_send_file(np2p_transfer_t *transfer, const char *file_path) {
+    if (!transfer || !transfer->engine || !transfer->engine->transfer || !file_path) {
+        fail_with("transfer manager is not attached");
+        return 0;
+    }
+    return transfer->engine->transfer->send_file(file_path);
+}
+
+int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id) {
+    if (!transfer || !transfer->engine || !transfer->engine->transfer)
+        return fail_with("transfer manager is not attached");
+    transfer->engine->transfer->cancel(transfer_id);
+    return 0;
 }
 
 int np2p_identity_public_key(np2p_engine_t *engine, uint8_t out_public_key[32]) {

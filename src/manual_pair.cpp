@@ -30,7 +30,7 @@ void changed(juice_agent_t *, juice_state_t state, void *user) {
 }
 void received(juice_agent_t *, const char *data, std::size_t size, void *user) noexcept {
     auto &queue = *static_cast<Queued *>(user);
-    if (size > 1200 || !queue.accept_data)
+    if (size > 2048 || !queue.accept_data)
         return;
     try {
         std::lock_guard<std::mutex> lock(queue.mutex);

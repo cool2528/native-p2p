@@ -109,6 +109,18 @@ std::string to_string(RelayMode mode) {
     return "unknown";
 }
 
+std::string to_string(DataPlaneMode mode) {
+    switch (mode) {
+    case DataPlaneMode::Auto:
+        return "auto";
+    case DataPlaneMode::LegacyV1:
+        return "legacy-v1";
+    case DataPlaneMode::QuicV1:
+        return "quic-v1";
+    }
+    return "legacy-v1";
+}
+
 std::string to_string(PredictionMode mode) {
     switch (mode) {
     case PredictionMode::Off:
@@ -182,6 +194,7 @@ SdkConfig sdk_preset(SdkPreset preset) {
         return base_preset();
     case SdkPreset::ManualNoServer: {
         auto cfg = base_preset();
+        cfg.data_plane_mode = DataPlaneMode::LegacyV1;
         cfg.signaling_mode = SignalingMode::ManualCode;
         cfg.stun_pool = {endpoint("stun.cloudflare.com:3478")};
         cfg.prediction_mode = PredictionMode::Off; // manual pairing is lite ICE today
@@ -189,6 +202,7 @@ SdkConfig sdk_preset(SdkPreset preset) {
     }
     case SdkPreset::LanOnly: {
         SdkConfig cfg;
+        cfg.data_plane_mode = DataPlaneMode::LegacyV1;
         cfg.signaling_mode = SignalingMode::LanDiscovery;
         cfg.lan_discovery = true;
         cfg.prediction_mode = PredictionMode::Off;
@@ -204,6 +218,7 @@ SdkConfig sdk_preset(SdkPreset preset) {
     }
     case SdkPreset::RelayRequired: {
         auto cfg = base_preset();
+        cfg.data_plane_mode = DataPlaneMode::LegacyV1;
         cfg.prediction_mode = PredictionMode::Off;
         use_managed_cloudflare(cfg);
         cfg.relay_mode = RelayMode::RelayRequired;
@@ -245,6 +260,12 @@ SdkPreset sdk_preset_from_string(std::string_view name) {
 }
 
 void validate_sdk_config(const SdkConfig &cfg) {
+    require(cfg.quic_max_stream_window_bytes >= 64u * 1024 &&
+                cfg.quic_max_stream_window_bytes <= 1024ull * 1024 * 1024,
+            "quic_max_stream_window_bytes must be 64 KiB..1 GiB");
+    require(cfg.quic_max_conn_window_bytes >= 64u * 1024 &&
+                cfg.quic_max_conn_window_bytes <= 1024ull * 1024 * 1024,
+            "quic_max_conn_window_bytes must be 64 KiB..1 GiB");
     require(cfg.linear_budget >= 1 && cfg.linear_budget <= 50, "linear_budget must be 1..50");
     require(cfg.random_budget >= 1 && cfg.random_budget <= 100, "random_budget must be 1..100");
     if (cfg.prediction_mode == PredictionMode::Aggressive)

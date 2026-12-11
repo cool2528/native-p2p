@@ -38,6 +38,9 @@ struct SessionDiagnostics {
     std::string selected_local;
     std::string selected_remote;
     std::string nat_profile; // last classification fed to prediction, if any
+    std::string data_plane;  // "legacy-v1" or "quic-v1"
+    std::uint64_t cwnd_bytes = 0;       // QUIC congestion window (0 on legacy)
+    std::uint64_t bytes_in_flight = 0;  // QUIC in-flight bytes (0 on legacy)
     std::uint64_t datagrams_sent = 0;
     std::uint64_t datagrams_received = 0;
     std::uint64_t stream_bytes_sent = 0;     // payload bytes first transmitted
@@ -72,6 +75,7 @@ struct SessionConfig {
     std::string room;
     bool offer = true;
     std::string bind_address; // empty = all interfaces (dual-stack gathering)
+    int udp_buffer_bytes = 4 * 1024 * 1024; // ICE socket buffers; 0 = libjuice default (1 MiB)
     int connect_timeout_seconds = 30;
     int relay_after_seconds = 10; // signaling-relay fallback delay (WssRelay mode)
     int relay_heartbeat_seconds = 10; // relay-mode heartbeat cadence; 0 disables
@@ -128,7 +132,7 @@ class Session {
     // makes no delivery guarantee after stop either.
     void stop();
 
-    // Datagram mode: payload <= 997 bytes (AEAD channel-1 plaintext cap).
+    // Datagram mode: payload <= 1397 bytes (AEAD channel-1 plaintext cap).
     bool send_datagram(const Bytes &data);
     // Reliable ordered stream mode: arbitrary chunking, per-stream ordering.
     bool stream_write(std::uint32_t stream_id, const Bytes &data);
@@ -136,6 +140,14 @@ class Session {
 
     bool connected() const;
     std::string selected_path() const; // "" until a path is selected
+    const SdkConfig &sdk_config() const;
+    // Replace the stream-data/eof handlers (used by the transfer layer).
+    // May be called before or after start(); the previous handlers stop
+    // receiving stream events. Forward raw streams via the transfer layer's
+    // host handlers if they must keep flowing. Always returns true.
+    bool set_stream_callbacks(SessionCallbacks callbacks);
+    // Atomically stop dispatching stream callbacks (transfer teardown).
+    void disable_stream_callbacks();
     // Ed25519 identity public key in X25519 mode (empty in PSK mode).
     std::array<std::uint8_t, 32> identity_public_key() const;
 

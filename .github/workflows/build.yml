@@ -283,10 +283,18 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
-      - name: Install OpenSSL headers
+      - name: Build pinned static OpenSSL (>= 3.5 for QUIC; apt libssl-dev is 3.0)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y libssl-dev
+          git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-src"
+          cd "$RUNNER_TEMP/openssl-src"
+          perl Configure linux-x86_64 no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-local" --openssldir="$RUNNER_TEMP/openssl-local/ssl" \
+            > configure.log 2>&1 || { tail -20 configure.log; echo "::error::OPENSSL CONFIGURE: $(tail -3 configure.log | tr '\n\r' '  ')"; exit 1; }
+          make -j"$(nproc)" build_sw > build.log 2>&1 || { grep -E "error:" build.log | head -20; echo "::error::OPENSSL BUILD: $(grep -E 'error:' build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
+          make install_sw > install.log 2>&1
+          echo "OPENSSL_LIBDIR=$(dirname "$(find "$RUNNER_TEMP/openssl-local" -name libssl.a | head -1)")" >> "$GITHUB_ENV"
+          ls -lh "$RUNNER_TEMP/openssl-local"/lib*/libssl.a
+          cd "$GITHUB_WORKSPACE"
       - name: Configure sanitizer build
         run: |
           cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug \
@@ -294,6 +302,11 @@ jobs:
             -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -g" \
             -DCMAKE_EXE_LINKER_FLAGS="-fsanitize=address,undefined" \
             -DCMAKE_SHARED_LINKER_FLAGS="-fsanitize=address,undefined" \
+            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl-local" \
+            -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-local/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$OPENSSL_LIBDIR/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$OPENSSL_LIBDIR/libssl.a" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE \
             > configure.log 2>&1 || { tail -30 configure.log; echo "::error::SANITIZER CONFIGURE: $(grep -A4 'CMake Error' configure.log | head -8 | tr '\n\r' '  ')"; exit 1; }
       - name: Build tests with sanitizers
         run: |
@@ -347,9 +360,21 @@ jobs:
           ls -lh build-android-runtime/libnativep2p.so
       - name: Build desktop signaling and demo binaries
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y libssl-dev
+          git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-host-src"
+          cd "$RUNNER_TEMP/openssl-host-src"
+          perl Configure linux-x86_64 no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-host" --openssldir="$RUNNER_TEMP/openssl-host/ssl" \
+            > configure.log 2>&1 || { tail -20 configure.log; exit 1; }
+          make -j"$(nproc)" build_sw > build.log 2>&1 || { grep -E "error:" build.log | head -20; exit 1; }
+          make install_sw > install.log 2>&1
+          HOST_SSL_LIBDIR=$(dirname "$(find "$RUNNER_TEMP/openssl-host" -name libssl.a | head -1)")
+          cd "$GITHUB_WORKSPACE"
           cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
-            -DOPENSSL_USE_STATIC_LIBS=FALSE > host-configure.log 2>&1 || { tail -20 host-configure.log; exit 1; }
+            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl-host" \
+            -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-host/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$HOST_SSL_LIBDIR/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$HOST_SSL_LIBDIR/libssl.a" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > host-configure.log 2>&1 || { tail -20 host-configure.log; exit 1; }
           cmake --build build-host --target p2p_signal p2p_sdk_demo -j > host-build.log 2>&1 || { grep -E "error:" host-build.log | head -20; exit 1; }
           ls -lh build-host/bin/p2p_signal build-host/bin/p2p_sdk_demo
       - name: Run emulator end-to-end test

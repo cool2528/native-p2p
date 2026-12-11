@@ -18,6 +18,7 @@ typedef struct udp_socket_config {
 	const char *bind_address;
 	uint16_t port_begin;
 	uint16_t port_end;
+	int buffer_bytes; // 0 = default (1 MiB)
 } udp_socket_config_t;
 
 socket_t udp_create_socket(const udp_socket_config_t *config);

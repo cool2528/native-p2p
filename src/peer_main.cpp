@@ -74,7 +74,7 @@ void done_cb(juice_agent_t *, void *u) {
     static_cast<Inbox *>(u)->push(std::move(e));
 }
 void recv_cb(juice_agent_t *, const char *p, std::size_t n, void *u) {
-    if (n > 1200)
+    if (n > 2048)
         return;
     Event e;
     e.kind = 'R';

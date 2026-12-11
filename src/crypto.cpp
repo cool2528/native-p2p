@@ -61,7 +61,9 @@ Key hmac256(const Key &key, const Bytes &data) {
 std::size_t max_plaintext(std::uint8_t channel) {
     if (channel > 1)
         throw std::invalid_argument("Invalid cipher channel");
-    return channel == 0 ? 64000 : 1000;
+    // Channel 1 raised from 1000 to 1400 so stream chunks can use a larger
+    // payload per packet (closer to the common 1500-byte path MTU).
+    return channel == 0 ? 64000 : 1400;
 }
 } // namespace
 Key key_from_hex(std::string_view text) {
@@ -296,10 +298,15 @@ SessionCipher::SessionCipher(const Key &psk, const Key &a, const Key &b, std::st
         OPENSSL_cleanse(ab.data(), ab.size());
         OPENSSL_cleanse(ba.data(), ba.size());
     }
+    ctx_ = EVP_CIPHER_CTX_new();
+    if (!ctx_)
+        throw std::runtime_error("Cipher context allocation failed");
 }
 SessionCipher::~SessionCipher() {
     OPENSSL_cleanse(send_keys_.data(), sizeof(send_keys_));
     OPENSSL_cleanse(receive_keys_.data(), sizeof(receive_keys_));
+    if (ctx_)
+        EVP_CIPHER_CTX_free(ctx_);
 }
 Bytes SessionCipher::seal(std::uint8_t channel, const Bytes &plain) {
     if (plain.size() > max_plaintext(channel))
@@ -311,27 +318,24 @@ Bytes SessionCipher::seal(std::uint8_t channel, const Bytes &plain) {
     append_u64(out, seq);
     std::array<std::uint8_t, 12> iv{'p', '2', channel, out[6]};
     std::copy_n(out.begin() + 8, 8, iv.begin() + 4);
-    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
-                                                                        EVP_CIPHER_CTX_free);
-    if (!ctx)
-        throw std::runtime_error("Cipher allocation failed");
-    require(EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
+    EVP_CIPHER_CTX *ctx = ctx_;
+    require(EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
             "AES-GCM init failed");
-    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr), "AES-GCM IV failed");
-    require(EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, send_keys_[channel].data(), iv.data()),
+    require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr), "AES-GCM IV failed");
+    require(EVP_EncryptInit_ex(ctx, nullptr, nullptr, send_keys_[channel].data(), iv.data()),
             "AES-GCM key failed");
     int n = 0;
-    require(EVP_EncryptUpdate(ctx.get(), nullptr, &n, out.data(), 16), "AES-GCM AAD failed");
+    require(EVP_EncryptUpdate(ctx, nullptr, &n, out.data(), 16), "AES-GCM AAD failed");
     out.resize(16 + plain.size() + 16);
     int written = 0;
     if (!plain.empty())
-        require(EVP_EncryptUpdate(ctx.get(), out.data() + 16, &written, plain.data(),
+        require(EVP_EncryptUpdate(ctx, out.data() + 16, &written, plain.data(),
                                   static_cast<int>(plain.size())),
                 "AES-GCM encrypt failed");
-    require(EVP_EncryptFinal_ex(ctx.get(), out.data() + 16 + written, &n), "AES-GCM final failed");
+    require(EVP_EncryptFinal_ex(ctx, out.data() + 16 + written, &n), "AES-GCM final failed");
     if (static_cast<std::size_t>(written + n) != plain.size())
         throw std::runtime_error("Unexpected GCM size");
-    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_GET_TAG, 16, out.data() + 16 + plain.size()),
+    require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, 16, out.data() + 16 + plain.size()),
             "AES-GCM tag failed");
     return out;
 }
@@ -350,29 +354,26 @@ std::optional<Bytes> SessionCipher::open(std::uint8_t channel, const Bytes &pack
     }
     std::array<std::uint8_t, 12> iv{'p', '2', channel, packet[6]};
     std::copy_n(packet.begin() + 8, 8, iv.begin() + 4);
-    std::unique_ptr<EVP_CIPHER_CTX, decltype(&EVP_CIPHER_CTX_free)> ctx(EVP_CIPHER_CTX_new(),
-                                                                        EVP_CIPHER_CTX_free);
-    if (!ctx)
-        throw std::runtime_error("Cipher allocation failed");
-    require(EVP_DecryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
+    EVP_CIPHER_CTX *ctx = ctx_;
+    require(EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
             "AES-GCM decrypt init failed");
-    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_IVLEN, 12, nullptr),
+    require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr),
             "AES-GCM decrypt IV failed");
-    require(EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, receive_keys_[channel].data(), iv.data()),
+    require(EVP_DecryptInit_ex(ctx, nullptr, nullptr, receive_keys_[channel].data(), iv.data()),
             "AES-GCM decrypt key failed");
     int n = 0;
-    require(EVP_DecryptUpdate(ctx.get(), nullptr, &n, packet.data(), 16), "AES-GCM decrypt AAD failed");
+    require(EVP_DecryptUpdate(ctx, nullptr, &n, packet.data(), 16), "AES-GCM decrypt AAD failed");
     std::size_t size = packet.size() - 32;
     Bytes plain(size + 16);
     int written = 0;
     if (size)
-        require(EVP_DecryptUpdate(ctx.get(), plain.data(), &written, packet.data() + 16,
+        require(EVP_DecryptUpdate(ctx, plain.data(), &written, packet.data() + 16,
                                   static_cast<int>(size)),
                 "AES-GCM decrypt failed");
-    require(EVP_CIPHER_CTX_ctrl(ctx.get(), EVP_CTRL_GCM_SET_TAG, 16,
+    require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, 16,
                                 const_cast<std::uint8_t *>(packet.data() + 16 + size)),
             "AES-GCM decrypt tag failed");
-    if (EVP_DecryptFinal_ex(ctx.get(), plain.data() + written, &n) != 1) {
+    if (EVP_DecryptFinal_ex(ctx, plain.data() + written, &n) != 1) {
         OPENSSL_cleanse(plain.data(), plain.size());
         return {};
     }

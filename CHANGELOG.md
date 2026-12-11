@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.3.0 — 2026-12-11
+
+QUIC 数据面与大文件传输版本（在 `v0.2.1` 基础上演进；`v0.2.x` 已发布版本保持不变）：
+
+- **Phase 1 底层提速**：`SessionCipher` 复用单个 `EVP_CIPHER_CTX`；Channel 1 明文上限 1000→1400B、`recv_cb` 上限 1200→2048B；ICE UDP 缓冲可配（`SessionConfig.udp_buffer_bytes`，默认 4 MiB，经 libjuice 在 64 KiB–64 MiB 钳制）；Inbox 条件变量唤醒替代固定轮询节奏。
+- **Phase 2 QUIC 数据面（`p2p_quic`）**：vendored ngtcp2 v1.19.0（静态、lib-only）+ OpenSSL 3.6.3 主线 QUIC TLS 后端；ICE 连通后经 Channel 0 交换临时 Ed25519 证书 SPKI 指纹并双向钉扎（mTLS，保留既有 PSK/X25519+SAS 信任根），协商 `quic-v1`，旧端自动回退 Stream v1；BBR/CUBIC/Reno 可选、PLPMTUD、conn/stream 流控；诊断新增 `data_plane/cwnd_bytes/bytes_in_flight`（含原 `rtt_ema_ms` 的 QUIC 平滑 RTT）；25% 随机丢包用例在 QUIC 上通过。修复 pacing 调用约定（每批发包只更新一次 tx 时间），本机环回 64 MiB 文件稳态约 55 MB/s（含建连/哈希全程约 19 MB/s；真实千兆链路未测，不宣称 Gbps）。
+- **Phase 3 大文件传输（`p2p_transfer`）**：控制流（流 0）OFFER/RESUME_BITMAP/PROGRESS/DONE/CANCEL + 每块独立数据流，默认 4 MiB 分块、每块 SHA-256 + Merkle 根、全文件 SHA-256 收尾校验；`.np2p.part` 预分配落盘 + `.np2p.state` 位图，中断后重建 Manager/Session 自动跳过已校验块（含“全部落盘未收尾”直接完成）；专用写盘线程 + 32 MiB 有界写队列（满时反压网络线程），元数据在网络线程仅做哈希校验；发送前中继路径守卫（超 `max_relay_bytes`/显式上限且未 `allow_relay_bulk` 时拒绝大文件）；C++ API（`TransferManager`）、C ABI（`include/nativep2p/transfer.h`，所有平台）、演示程序 `--send-file/--recv-dir`；新增 `transfer` 测试套件（整包/空文件/宿主原始流转发/中断续传/C ABI 热挂载）。
+- **Session 接口**：新增 `sdk_config()` 访问器与可热插拔的流回调安装/停用（`set_stream_callbacks`/`disable_stream_callbacks`，回调分发加锁拷贝，支持运行中挂载 TransferManager）；管理器析构用共享守卫与 Session 回调竞态隔离。
+- **CI**：sanitizers 与 android-runtime 的 host 构建改由源码构建 OpenSSL 3.6.3（ apt 的 3.0 无 QUIC，主线后端配置会失败）；Android arm64 `.so` 本地交叉编译验证通过并导出新 C ABI 符号。
+- **已知边界**：Java/Swift 便利包装未加传输方法（可直调 C ABI）；`Session::restart()` 后存量传输靠新会话的 RESUME_BITMAP 续传（发送端需重新 `send_file`）；真实千兆/跨网吞吐、真机移动端与真实路由器仍待外部验证。
+
 ## 0.2.1 — 2026-12-11
 
 审计修复补丁版（`v0.2.0` 已发布且不可变，本版在其基础上修复）：

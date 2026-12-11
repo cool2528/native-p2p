@@ -116,6 +116,11 @@ typedef struct juice_config {
 
 	void *user_ptr;
 
+	// Local extension: requested SO_RCVBUF/SO_SNDBUF size in bytes for the
+	// ICE UDP socket. 0 selects the historical 1 MiB default; values are
+	// clamped to [64 KiB, 64 MiB] and the OS may cap them further.
+	int udp_buffer_bytes;
+
 } juice_config_t;
 
 JUICE_EXPORT juice_agent_t *juice_create(const juice_config_t *config);

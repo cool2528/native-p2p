@@ -26,6 +26,17 @@ NativeP2P 自主实现 TLS 房间信令、同 socket STUN 采样扩展、受限�
 
 该文件作为上游源码保留，当前默认构建未启用 `FUZZER`。其单独许可不应被主体 MPL 声明覆盖。
 
+## ngtcp2
+
+| 项目 | 内容 |
+| --- | --- |
+| 上游 | [ngtcp2/ngtcp2](https://github.com/ngtcp2/ngtcp2) |
+| 版本 | v1.19.0 |
+| 源码 | [third_party/ngtcp2](third_party/ngtcp2/)（仅 `lib/`、`crypto/`、`cmake/`、`third-party/` 与顶层构建文件） |
+| 主体许可 | MIT，完整文本见 [COPYING](third_party/ngtcp2/COPYING) |
+
+用途：QUIC（RFC 9000）数据面状态机（`p2p_quic`），使用其 `crypto/ossl` 后端直接复用 OpenSSL 3.6.3 的主线 QUIC TLS 接口。本地修改仅限构建集成（根 `CMakeLists.txt` 静态 lib-only 配置），未改动上游协议实现。
+
 ## OpenSSL
 
 - 上游：[OpenSSL](https://www.openssl.org/)，[源码仓库](https://github.com/openssl/openssl)。

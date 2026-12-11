@@ -6,6 +6,8 @@
 #include <string_view>
 #include <vector>
 
+typedef struct evp_cipher_ctx_st EVP_CIPHER_CTX;
+
 namespace p2p {
 using Bytes = std::vector<std::uint8_t>;
 using Key = std::array<std::uint8_t, 32>;
@@ -80,5 +82,6 @@ class SessionCipher {
     std::array<std::uint64_t, 2> sequence_{};
     std::array<Replay, 2> replay_{};
     bool offer_;
+    EVP_CIPHER_CTX *ctx_ = nullptr; // reused across seal/open (thread-confined)
 };
 } // namespace p2p

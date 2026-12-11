@@ -2,6 +2,7 @@
 
 #include "p2p/netmap.hpp"
 #include "p2p/punch.hpp"
+#include "p2p/quic_engine.hpp"
 #include "p2p/signaling.hpp"
 #include "p2p/wire.hpp"
 
@@ -421,6 +422,7 @@ struct Event {
 };
 struct Inbox {
     std::mutex mutex;
+    std::condition_variable changed;
     std::deque<Event> events;
     std::size_t bytes = 0;
     std::atomic<bool> overflow{false};
@@ -437,6 +439,19 @@ struct Inbox {
         } catch (...) {
             overflow = true;
         }
+        changed.notify_one();
+    }
+    bool events_empty() {
+        std::lock_guard<std::mutex> lock(mutex);
+        return events.empty();
+    }
+    // Sleep until the next ICE callback arrives (or the timeout elapses):
+    // data-plane packets wake the worker immediately instead of waiting for
+    // the next broker recv poll.
+    void wait_empty(int timeout_ms) {
+        std::unique_lock<std::mutex> lock(mutex);
+        changed.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                         [&] { return !events.empty() || overflow.load(); });
     }
     std::deque<Event> take() {
         std::lock_guard<std::mutex> lock(mutex);
@@ -464,7 +479,7 @@ void gathered_cb(juice_agent_t *, void *u) {
     static_cast<Inbox *>(u)->push(std::move(e));
 }
 void recv_cb(juice_agent_t *, const char *p, std::size_t n, void *u) {
-    if (n > 1200)
+    if (n > 2048)
         return;
     Event e;
     e.kind = 'R';
@@ -541,7 +556,9 @@ std::string to_string(SessionError error) {
 struct Session::Impl {
     SessionConfig cfg;
     SessionCallbacks cb;
+    std::mutex cb_mutex; // guards cb.on_stream_data / cb.on_stream_eof swaps
     std::thread worker;
+    std::atomic<bool> stream_callbacks_enabled{true};
     std::atomic<bool> started{false};
     std::atomic<bool> stopping{false};
     std::atomic<bool> is_connected{false};
@@ -579,6 +596,31 @@ struct Session::Impl {
         }
         if (cb.on_path)
             cb.on_path(value);
+    }
+    // Stream dispatch copies the handler under cb_mutex so that
+    // set_stream_callbacks() can safely swap handlers from any thread
+    // (e.g. TransferManager attaching to a running session).
+    void dispatch_stream_data(std::uint32_t stream_id, const Bytes &data) {
+        if (!stream_callbacks_enabled.load())
+            return;
+        std::function<void(std::uint32_t, const Bytes &)> fn;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            fn = cb.on_stream_data;
+        }
+        if (stream_callbacks_enabled.load() && fn)
+            fn(stream_id, data);
+    }
+    void dispatch_stream_eof(std::uint32_t stream_id) {
+        if (!stream_callbacks_enabled.load())
+            return;
+        std::function<void(std::uint32_t)> fn;
+        {
+            std::lock_guard<std::mutex> lock(cb_mutex);
+            fn = cb.on_stream_eof;
+        }
+        if (stream_callbacks_enabled.load() && fn)
+            fn(stream_id);
     }
     void run();
 };
@@ -677,7 +719,7 @@ SessionDiagnostics Session::diagnostics() const {
 }
 
 bool Session::send_datagram(const Bytes &data) {
-    if (data.size() > 997)
+    if (data.size() > 1397)
         return false;
     std::lock_guard<std::mutex> lock(impl_->mutex);
     if (impl_->datagrams.size() >= 4096) {
@@ -709,12 +751,26 @@ bool Session::stream_close(std::uint32_t stream_id) {
     return true;
 }
 
+void Session::disable_stream_callbacks() { impl_->stream_callbacks_enabled = false; }
+
+bool Session::set_stream_callbacks(SessionCallbacks callbacks) {
+    {
+        std::lock_guard<std::mutex> lock(impl_->cb_mutex);
+        impl_->cb.on_stream_data = std::move(callbacks.on_stream_data);
+        impl_->cb.on_stream_eof = std::move(callbacks.on_stream_eof);
+    }
+    impl_->stream_callbacks_enabled = true;
+    return true;
+}
+
 bool Session::connected() const { return impl_->is_connected.load(); }
 
 std::string Session::selected_path() const {
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->path;
 }
+
+const SdkConfig &Session::sdk_config() const { return impl_->cfg.sdk; }
 
 void Session::Impl::run() {
     auto fail = [this](SessionError code, const std::string &message) {
@@ -801,6 +857,53 @@ void Session::Impl::run() {
         SessionCipher cipher(session_key, cfg.offer ? local_nonce : peer_nonce,
                              cfg.offer ? peer_nonce : local_nonce, cfg.room, cfg.offer);
         OPENSSL_cleanse(session_key.data(), session_key.size());
+
+        // --- QUIC data plane setup (negotiated over channel 0) ---
+        auto now_ns = [] {
+            return static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    Clock::now().time_since_epoch())
+                    .count());
+        };
+        std::mt19937_64 drop_rng(cfg.test_drop_seed);
+        std::unique_ptr<juice_agent_t, AgentDelete> agent;
+        const bool quic_local_capable = cfg.sdk.data_plane_mode != DataPlaneMode::LegacyV1;
+        std::unique_ptr<QuicEngine> quic;
+        std::string quic_error;
+        bool quic_was_connected = false;
+        if (quic_local_capable) {
+            QuicCallbacks qcb;
+            qcb.on_packet = [&](const Bytes &packet) {
+                if (cfg.test_drop_percent > 0 &&
+                    static_cast<int>(drop_rng() % 100) < cfg.test_drop_percent) {
+                    dropped_outbound_++;
+                    return; // simulated loss (QUIC retransmits)
+                }
+                if (agent)
+                    (void)juice_send(agent.get(), reinterpret_cast<const char *>(packet.data()),
+                                     packet.size());
+            };
+            qcb.on_stream_data = [&](std::uint32_t app_id, const Bytes &data) {
+                stream_bytes_received_ += data.size();
+                this->dispatch_stream_data(app_id, data);
+            };
+            qcb.on_stream_eof = [&](std::uint32_t app_id) { this->dispatch_stream_eof(app_id); };
+            qcb.on_stream_acked = [&](std::uint32_t, std::size_t payload) {
+                const std::size_t current = stream_queued_bytes_.load();
+                stream_queued_bytes_ = current >= payload ? current - payload : 0;
+            };
+            qcb.on_connected = [&] { quic_was_connected = true; };
+            qcb.on_error = [&](const std::string &message) { quic_error = message; };
+            quic = std::make_unique<QuicEngine>(cfg.offer ? QuicRole::Client : QuicRole::Server,
+                                                std::array<std::uint8_t, 32>{}, cfg.sdk,
+                                                std::move(qcb));
+        }
+        bool peer_q_received = false;
+        bool peer_quic_capable = false;
+        std::array<std::uint8_t, 32> peer_quic_fp{};
+        bool quic_decided = false;
+        bool quic_started = false;
+        std::optional<Clock::time_point> ice_connected_at;
         // NOTE: cfg.psk (the Impl-owned copy) must survive run() so that
         // restart() can re-derive; it is cleansed only in ~Impl below.
 
@@ -863,13 +966,14 @@ void Session::Impl::run() {
             ice_cfg.turn_servers = &turn;
             ice_cfg.turn_servers_count = 1;
         }
+        ice_cfg.udp_buffer_bytes = cfg.udp_buffer_bytes;
         ice_cfg.cb_state_changed = state_cb;
         ice_cfg.cb_candidate = candidate_cb;
         ice_cfg.cb_gathering_done = gathered_cb;
         ice_cfg.cb_recv = recv_cb;
         ice_cfg.user_ptr = &inbox;
         juice_set_log_level(JUICE_LOG_LEVEL_NONE); // never log ICE credentials
-        std::unique_ptr<juice_agent_t, AgentDelete> agent(juice_create(&ice_cfg));
+        agent.reset(juice_create(&ice_cfg));
         if (!agent)
             throw std::runtime_error("ICE agent creation failed");
         if (relay_required)
@@ -881,6 +985,12 @@ void Session::Impl::run() {
         ice_ok(juice_get_local_description(agent.get(), description, sizeof(description)),
                "Local ICE description failed");
         send_app(app_text('D', description, 4096));
+        {
+            Bytes q{'Q', static_cast<std::uint8_t>(quic_local_capable ? 1 : 0)};
+            const auto fp = quic ? quic->local_fingerprint() : std::array<std::uint8_t, 32>{};
+            q.insert(q.end(), fp.begin(), fp.end());
+            send_app(q);
+        }
         if (mapping) {
             char line[256];
             std::snprintf(line, sizeof(line), "a=candidate:mapped0 1 UDP 2130706431 %s %u typ host",
@@ -912,6 +1022,9 @@ void Session::Impl::run() {
         };
         std::map<std::uint32_t, SendState> senders;
         std::map<std::uint32_t, RecvState> receivers;
+        std::deque<std::pair<std::uint32_t, Bytes>> held_stream_app;
+        std::set<std::uint32_t> held_fin;
+        std::set<std::uint32_t> legacy_streams; // streams pinned to the legacy plane
         std::deque<Bytes> control_plain;
         double rtt_ema_ms = 0;
         bool has_rtt = false;
@@ -920,7 +1033,6 @@ void Session::Impl::run() {
                 return 250.0;
             return std::min(1000.0, std::max(100.0, 3.0 * rtt_ema_ms));
         };
-        std::mt19937_64 drop_rng(cfg.test_drop_seed);
         bool relay_active = false;
         bool ice_dead = false;
         bool announced_connected = false;
@@ -1011,16 +1123,14 @@ void Session::Impl::run() {
                 if (seq == recv.next_expected) {
                     Bytes data(plain.begin() + 12, plain.end());
                     stream_bytes_received_ += data.size();
-                    if (cb.on_stream_data)
-                        cb.on_stream_data(stream, data);
+                    dispatch_stream_data(stream, data);
                     ++recv.next_expected;
                     for (;;) {
                         auto it = recv.buffered.find(recv.next_expected);
                         if (it == recv.buffered.end())
                             break;
                         stream_bytes_received_ += it->second.size();
-                        if (cb.on_stream_data)
-                            cb.on_stream_data(stream, it->second);
+                        dispatch_stream_data(stream, it->second);
                         recv.buffered.erase(it);
                         ++recv.next_expected;
                     }
@@ -1081,8 +1191,7 @@ void Session::Impl::run() {
                     ++recv.next_expected;
                     if (!recv.eof_delivered) {
                         recv.eof_delivered = true;
-                        if (cb.on_stream_eof)
-                            cb.on_stream_eof(stream);
+                        dispatch_stream_eof(stream);
                     }
                 }
                 queue_ack(stream);
@@ -1180,14 +1289,23 @@ void Session::Impl::run() {
                     put_u16(app, e.mapped_port);
                     send_app(app);
                 } else if (e.kind == 'R') {
-                    handle_sealed1(e.data);
+                    const bool legacy_packet =
+                        e.data.size() >= 4 &&
+                        std::equal(e.data.begin(), e.data.begin() + 4, Bytes{'N', 'P', 'P', '1'}.begin());
+                    if (quic && quic_started && !legacy_packet) {
+                        quic->on_packet(e.data, now_ns());
+                    } else if (quic && !legacy_packet) {
+                        handle_sealed1(e.data);
+                    } else {
+                        handle_sealed1(e.data);
+                    }
                 }
             }
 
             if (!broker_dead) {
                 std::optional<Bytes> frame;
                 try {
-                    frame = channel->recv_frame(5);
+                    frame = channel->recv_frame(1);
                 } catch (...) {
                     // A dead broker channel is only fatal before direct ICE
                     // connects or while relaying over it; afterwards the
@@ -1262,6 +1380,18 @@ void Session::Impl::run() {
                              old->second.port != port))
                             throw std::runtime_error("Conflicting mapping observation");
                         remote_ordered[index] = MappingSample{server, ip, port};
+                    } else if (kind == 'Q') {
+                        const auto capable = reader.u8();
+                        if (plain->size() != 34)
+                            throw SessionFailure(SessionError::ProtocolError,
+                                                 "Invalid QUIC capability frame");
+                        peer_quic_capable = capable != 0;
+                        peer_q_received = true;
+                        for (std::size_t i = 0; i < 32; ++i)
+                            peer_quic_fp[i] = reader.u8();
+                        reader.done();
+                        if (quic)
+                            quic->set_expected_peer_fingerprint(peer_quic_fp);
                     } else if (kind == 'W') {
                         const auto len = reader.u16();
                         // Remaining bytes are the channel-1 packet.
@@ -1288,6 +1418,8 @@ void Session::Impl::run() {
                  juice_get_state(agent.get()) == JUICE_STATE_COMPLETED);
             if (ice_connected) {
                 ever_connected = true;
+                if (!ice_connected_at)
+                    ice_connected_at = now;
                 mark_connected();
                 char local[JUICE_MAX_CANDIDATE_SDP_STRING_LEN], remote[JUICE_MAX_CANDIDATE_SDP_STRING_LEN];
                 if (juice_get_selected_candidates(agent.get(), local, sizeof(local), remote,
@@ -1322,6 +1454,35 @@ void Session::Impl::run() {
                 mark_connected();
                 set_path("relay");
             }
+            // QUIC negotiation decision once ICE is up and the peer's
+            // capability frame is known (or a short grace period elapsed).
+            if (!quic_decided && ever_connected) {
+                const bool grace_expired =
+                    ice_connected_at && now >= *ice_connected_at + std::chrono::seconds(3);
+                if (peer_q_received || grace_expired) {
+                    quic_decided = true;
+                    const bool use_quic = quic && peer_q_received && peer_quic_capable;
+                    if (use_quic) {
+                        quic->set_expected_peer_fingerprint(peer_quic_fp);
+                        quic_started = true;
+                        if (cfg.offer)
+                            quic->start_handshake(now_ns());
+                    } else if (cfg.sdk.data_plane_mode == DataPlaneMode::QuicV1) {
+                        throw SessionFailure(SessionError::ProtocolError,
+                                             "peer does not support quic-v1 data plane");
+                    }
+                }
+            }
+            if (quic && quic_started)
+                quic->pump(now_ns());
+            if (quic && quic->failed()) {
+                if (quic_was_connected)
+                    throw SessionFailure(SessionError::ProtocolError,
+                                         quic_error.empty() ? "QUIC connection failed" : quic_error);
+                quic.reset();
+                quic_started = false;
+                quic_decided = true; // fall back to legacy for unsent streams
+            }
             if (!ever_connected && now >= connect_deadline)
                 throw SessionFailure(SessionError::ConnectTimeout, "Session connect deadline elapsed");
 
@@ -1340,6 +1501,13 @@ void Session::Impl::run() {
                 std::lock_guard<std::mutex> lock(mutex);
                 diag_.ice_state = juice_state_to_string(juice_get_state(agent.get()));
                 diag_.rtt_ema_ms = has_rtt ? rtt_ema_ms : 0;
+                diag_.data_plane = (quic && quic->connected()) ? "quic-v1" : "legacy-v1";
+                if (quic && quic->connected()) {
+                    const auto qs = quic->stats();
+                    diag_.cwnd_bytes = qs.cwnd_bytes;
+                    diag_.bytes_in_flight = qs.bytes_in_flight;
+                    diag_.rtt_ema_ms = qs.smoothed_rtt_ms;
+                }
                 if (have_snapshot) {
                     diag_.ice_candidate_pairs = snapshot.candidate_pairs;
                     diag_.ice_failed_candidate_pairs = snapshot.failed_candidate_pairs;
@@ -1423,6 +1591,10 @@ void Session::Impl::run() {
                         stream_app.swap(stream_pending);
                         fin_requests.swap(stream_fin_requests);
                     }
+                    stream_app.insert(stream_app.begin(), held_stream_app.begin(), held_stream_app.end());
+                    held_stream_app.clear();
+                    fin_requests.insert(held_fin.begin(), held_fin.end());
+                    held_fin.clear();
                     for (auto &data : pending) {
                         Bytes plain{1};
                         put_u16(plain, static_cast<std::uint16_t>(data.size()));
@@ -1431,14 +1603,31 @@ void Session::Impl::run() {
                         transmit_plain(plain);
                     }
                     for (auto &[stream_id, data] : stream_app) {
+                        if (quic && quic_started && !legacy_streams.count(stream_id)) {
+                            if (quic->connected())
+                                quic->stream_write(stream_id, data);
+                            else
+                                held_stream_app.emplace_back(stream_id, std::move(data));
+                            continue;
+                        }
+                        legacy_streams.insert(stream_id);
                         SendState &send = senders[stream_id];
-                        for (std::size_t off = 0; off < data.size(); off += 900) {
-                            const std::size_t len = std::min<std::size_t>(900, data.size() - off);
+                        for (std::size_t off = 0; off < data.size(); off += 1200) {
+                            const std::size_t len = std::min<std::size_t>(1200, data.size() - off);
                             send.chunks.emplace_back(data.begin() + off, data.begin() + off + len);
                         }
                     }
-                    for (const std::uint32_t stream_id : fin_requests)
-                        senders[stream_id].fin_requested = true;
+                    for (const std::uint32_t stream_id : fin_requests) {
+                        if (quic && quic_started && !legacy_streams.count(stream_id)) {
+                            if (quic->connected())
+                                quic->stream_close(stream_id);
+                            else
+                                held_fin.insert(stream_id);
+                        } else {
+                            legacy_streams.insert(stream_id);
+                            senders[stream_id].fin_requested = true;
+                        }
+                    }
                 }
                 const auto sent_at = Clock::now();
                 for (auto &[stream_id, send] : senders) {
@@ -1481,6 +1670,8 @@ void Session::Impl::run() {
                     }
                 }
             }
+            if (inbox.events_empty())
+                inbox.wait_empty(4);
         }
         agent.reset();
         channel.reset();
