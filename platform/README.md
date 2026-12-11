@@ -45,9 +45,9 @@ traversal, crypto, and transport policy lives in the core libraries.
 - Verified in GitHub Actions (`ios` job, macos-15): the core libraries build
   for `iphoneos` arm64 against a pinned OpenSSL built with the `ios64-xcrun`
   target, and `xcrun swiftc -typecheck -import-objc-header
-  include/nativep2p/nativep2p.h platform/ios/NativeP2P.swift` passes. The
-  resulting `libp2p_capi.a` is uploaded as the `nativep2p-ios-arm64`
-  artifact. On-device runtime validation is still pending.
+  include/nativep2p/nativep2p.h platform/ios/NativeP2P.swift` passes.
+  (CI does not upload artifacts — storage is billed; builds are verified
+  in-job only.) On-device runtime validation is still pending.
 
 ## Sharing the core
 

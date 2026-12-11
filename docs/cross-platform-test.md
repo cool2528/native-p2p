@@ -1,22 +1,22 @@
 # Windows、macOS 与 Linux 双机测试
 
-本流程使用同一次 Actions run 的对应平台包，以 Windows ↔ Mac 为主线，Linux 可替换任一 peer。先检查本机程序，再测同 LAN 的 TLS + ICE，最后按需测异地 STUN/TURN。`--plain` 在源码中严格限制为环回地址；双机步骤均使用 TLS，peer 均省略 `--bind 127.0.0.1`。
+本流程以 Windows ↔ Mac 为主线，Linux 可替换任一 peer。先检查本机程序，再测同 LAN 的 TLS + ICE，最后按需测异地 STUN/TURN。`--plain` 在源码中严格限制为环回地址；双机步骤均使用 TLS，peer 均省略 `--bind 127.0.0.1`。
 
-## 1. 下载正确的平台包
+## 1. 准备各平台的程序包
 
-打开 [cool2528/native-p2p → Actions](https://github.com/cool2528/native-p2p/actions)，选择 **Build and Test**，进入目标提交对应的 run。核对五个 job 的结果，在摘要页 **Artifacts** 下载：
+CI 不再上传 Actions artifacts（存储单独计费），平台包改为在每台测试机上按下方本地构建生成（包结构与 CI 内生成的测试包一致，顶层目录为 `native-p2p-<platform>/`）：
 
-| 测试机器 | Actions artifact | 内层平台包 |
-| --- | --- | --- |
-| Windows x64 | `native-p2p-windows-x64` | `native-p2p-windows-x64.zip` |
-| Apple Silicon Mac | `native-p2p-macos-arm64` | `native-p2p-macos-arm64.tar.gz` |
-| Intel Mac | `native-p2p-macos-x64` | `native-p2p-macos-x64.tar.gz` |
-| Linux x86_64 | `native-p2p-linux-x64` | `native-p2p-linux-x64.tar.gz` |
-| Linux aarch64 | `native-p2p-linux-arm64` | `native-p2p-linux-arm64.tar.gz` |
+| 测试机器 | 本地包名 |
+| --- | --- |
+| Windows x64 | `native-p2p-windows-x64.zip` |
+| Apple Silicon Mac | `native-p2p-macos-arm64.tar.gz` |
+| Intel Mac | `native-p2p-macos-x64.tar.gz` |
+| Linux x86_64 | `native-p2p-linux-x64.tar.gz` |
+| Linux aarch64 | `native-p2p-linux-arm64.tar.gz` |
 
-GitHub 下载可能先得到外层 artifact ZIP；先解到单独目录，再取其中的内层平台包及同名 `.sha256` 文件。每个内层包的顶层目录固定为 `native-p2p-<platform>/`。下载入口是 Actions run 的 Artifacts。本仓库的这一流程不创建 GitHub Release。操作参考 [GitHub 下载工作流产物说明](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/download-workflow-artifacts)。
+在每台机器上按根目录 README 的「本地源码构建」编译后，用 `scripts/package.py`（或既有打包流程）生成对应平台包并解包检查 `bin/`、`SHA256SUMS.txt`、`BUILDINFO.json`。
 
-五个 job 分别使用 `windows-2022`（x64）、`macos-15`（arm64）、`macos-15-intel`（x64）、`ubuntu-22.04`（x64）和 `ubuntu-22.04-arm`（ARM64），执行构建、CTest 和 11 项 loopback 集成验证。它们在 push `main`、pull request 或手动运行时触发，采用只读仓库权限。成功的 loopback 验证覆盖本机进程和 socket；跨平台、LAN 及异地的实际结果由下面的双机记录确认。
+五个 CI job 分别使用 `windows-2022`（x64）、`macos-15`（arm64）、`macos-15-intel`（x64）、`ubuntu-22.04`（x64）和 `ubuntu-22.04-arm`（ARM64），执行构建、CTest 和 11 项 loopback 集成验证。它们在 push `main`、pull request 或手动运行时触发，采用只读仓库权限。成功的 loopback 验证覆盖本机进程和 socket；跨平台、LAN 及异地的实际结果由下面的双机记录确认。
 
 包内含：
 

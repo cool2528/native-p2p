@@ -28,19 +28,11 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 - `p2p_tests`：策略、认证加密、协议及本机 ICE 测试。
 - `p2p_prediction_fixture`：驱动主入口非空预测路径的本机测试对端。
 
-## Actions 自动构建与下载
+## Actions 自动构建
 
-工作流在推送到 `main`、`pull_request` 和手动 `workflow_dispatch` 时触发，五个 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[9 项无信令手动配对验证](scripts/test_manual_pair.py)，通过后生成测试包：
+工作流在推送到 `main`（及 `v*` tag）、`pull_request` 和手动 `workflow_dispatch` 时触发，桌面五平台 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[9 项无信令手动配对验证](scripts/test_manual_pair.py)，并在 job 内生成测试包做解包冒烟测试；另有 Android（双 ABI，构建 `libnativep2p.so` 并校验 JNI 导出）、iOS（arm64 核心库 + Swift 类型检查）与 Linux Sanitizer（ASan/UBSan）job。
 
-| 平台 | runner | Actions artifact | 内层压缩包 |
-| --- | --- | --- | --- |
-| Windows x64 | `windows-2022` | `native-p2p-windows-x64` | `native-p2p-windows-x64.zip` |
-| macOS Apple Silicon | `macos-15`（arm64） | `native-p2p-macos-arm64` | `native-p2p-macos-arm64.tar.gz` |
-| macOS Intel | `macos-15-intel`（x64） | `native-p2p-macos-x64` | `native-p2p-macos-x64.tar.gz` |
-| Linux x64 | `ubuntu-22.04` | `native-p2p-linux-x64` | `native-p2p-linux-x64.tar.gz` |
-| Linux ARM64 | `ubuntu-22.04-arm` | `native-p2p-linux-arm64` | `native-p2p-linux-arm64.tar.gz` |
-
-登录 GitHub 后打开 [本仓库 Actions](https://github.com/cool2528/native-p2p/actions)，选择 **Build and Test** 对应提交的 run，在摘要页 **Artifacts** 下载所需平台产物。若下载得到 Actions 外层 ZIP，先解压，再取表中的平台压缩包；macOS/Linux 保留内层 `tar.gz`，使用 `tar` 解包。此处采用 Actions run 产物分发；实际是否构建、测试通过，以选定 run 的 job 和日志为准。
+**不再上传 Actions artifacts**（存储单独计费）：构建产物只留在各 job 工作区内验证后即弃，不保留下载副本。需要可执行包时，请按下方「本地源码构建」在本地生成。
 
 包内包含 `bin/` 下的 3 个正式程序、2 个测试程序及原生静态 OpenSSL CLI，以及 `config/openssl.cnf`、许可、文档、`SHA256SUMS.txt` 和 `BUILDINFO.json`；临时 TLS 测试私钥及凭据排除在上传内容外。CI 固定从源码构建 OpenSSL 3.6.3 并静态链接，Windows 使用静态 CRT。
 

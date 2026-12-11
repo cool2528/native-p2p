@@ -148,7 +148,7 @@ NativeP2P 核心库 (C++17)
 
 ## 12. 完成状态与仍需外部验证的边界
 
-P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_seconds`）与 broker 可配置空闲超时（`--idle-timeout-seconds`，默认 60s）配合，解决长连接 relay 被空闲踢线；`stream_write` 按在途未确认字节计的背压上限（`stream_queue_limit_bytes`，超限返回失败）；结构化错误码（`SessionError` + `on_error_code` 回调，C ABI 同步透传整数码）；`Session::diagnostics()` 与 C ABI JSON 快照（选路、计数器、ICE 诊断、RTT）；`Session::restart()` 同房间重配对（broker 对重复角色 HELLO 改为踢旧连接并新建房间代次，移动端断线重连受益）；GitHub Actions 新增 ASan/UBSan job 与 tag 驱动 Release job（产物多平台打包 + SHA256SUMS，未打 tag 实测前_release job 本身未验证_）。
+P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_seconds`）与 broker 可配置空闲超时（`--idle-timeout-seconds`，默认 60s）配合，解决长连接 relay 被空闲踢线；`stream_write` 按在途未确认字节计的背压上限（`stream_queue_limit_bytes`，超限返回失败）；结构化错误码（`SessionError` + `on_error_code` 回调，C ABI 同步透传整数码）；`Session::diagnostics()` 与 C ABI JSON 快照（选路、计数器、ICE 诊断、RTT）；`Session::restart()` 同房间重配对（broker 对重复角色 HELLO 改为踢旧连接并新建房间代次，移动端断线重连受益）；GitHub Actions 新增 ASan/UBSan job；CI 不上传 artifacts（存储单独计费），正式分发需另行以 GitHub Release 附件方式发布（tag 时直传 Release 而非 artifact 中转）。
 
 
 
@@ -156,8 +156,8 @@ P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_sec
 
 仍需真实环境验证（当前开发机不可达，非代码缺项）：
 
-1. **Android `.so` 全量构建**：✅ 已在 WSL Ubuntu 24.04 + NDK r27(Linux) + OpenSSL-Android(3.6.3) 交叉编译 `arm64-v8a` 与 `x86_64` 两 ABI 并导出全部 JNI/C ABI 符号（构建中修复了 Android libc++ 下的 `std::min` 模板推导问题）；GitHub Actions 已新增 `android` job（双 ABI，产物为 `nativep2p-android-<abi>` artifact），同构建在 CI 复现通过；未做真机/模拟器运行验证；
-2. **iOS 编译**：✅ GitHub Actions `ios` job（macos-15）已用 `ios64-xcrun` OpenSSL + CMake iOS 工具链编译核心库（iphoneos arm64，产物 `nativep2p-ios-arm64` artifact）并通过 `swiftc -typecheck` 对 C ABI 头的 Swift 包装检查；真机运行验证待设备；
+1. **Android `.so` 全量构建**：✅ 已在 WSL Ubuntu 24.04 + NDK r27(Linux) + OpenSSL-Android(3.6.3) 交叉编译 `arm64-v8a` 与 `x86_64` 两 ABI 并导出全部 JNI/C ABI 符号（构建中修复了 Android libc++ 下的 `std::min` 模板推导问题）；GitHub Actions 已新增 `android` job（双 ABI，在 job 内构建并校验导出符号；不上传 artifacts，存储单独计费），同构建在 CI 复现通过；未做真机/模拟器运行验证（模拟器运行时 job 正在补齐中）；
+2. **iOS 编译**：✅ GitHub Actions `ios` job（macos-15）已用 `ios64-xcrun` OpenSSL + CMake iOS 工具链编译核心库（iphoneos arm64 并在 job 内校验）并通过 `swiftc -typecheck` 对 C ABI 头的 Swift 包装检查；真机/模拟器运行验证待补；
 3. **真实路由器 UPnP/NAT-PMP**：客户端逻辑由伪网关往返测试覆盖，真机型差异（SOAP 变体、端口占用）待现场验证；
 4. **真实移动/公司网络矩阵**：CGNAT 丢包率、公司代理 CONNECT 行为、IPv6 覆盖率需现场数据，代码路径已通；
 5. **Cloudflare 托管 TURN 实账**：签发分支未用真实账户验证（代码按官方 API 形状实现），上线前用小流量账户跑一次；

@@ -58,29 +58,8 @@ jobs:
         run: python scripts/ci_package.py --platform '${{ matrix.platform }}'
       - name: Smoke test the extracted artifact
         run: python scripts/ci_package.py --platform '${{ matrix.platform }}' --smoke-only
-      - name: Upload runtime package
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: native-p2p-${{ matrix.platform }}
-          path: |
-            dist/actions/native-p2p-${{ matrix.platform }}.*
-          if-no-files-found: error
-          retention-days: 30
-      - name: Upload test diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: diagnostics-${{ matrix.platform }}
-          path: |
-            reports/ci/*.log
-            reports/ci/*.xml
-            reports/ci/*.json
-            reports/ci/integration/*.log
-            reports/ci/integration/*.json
-            reports/ci/manual/*.json
-            build-actions/Testing/Temporary/LastTest.log
-          if-no-files-found: ignore
-          retention-days: 14
+      # NOTE: no artifact uploads (storage is billed); packaging is verified
+      # by the smoke-test step above, logs stay in the job output.
 
   android:
     name: android-${{ matrix.abi }}
@@ -138,21 +117,7 @@ jobs:
           count=$("$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-android/libnativep2p.so | grep -c "Java_com_nativep2p_NativeP2P_native")
           echo "JNI exports: $count"
           test "$count" -ge 9
-      - name: Upload Android library
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: nativep2p-android-${{ matrix.abi }}
-          path: build-android/libnativep2p.so
-          if-no-files-found: error
-          retention-days: 30
-      - name: Upload diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: diagnostics-android-${{ matrix.abi }}
-          path: ci-logs/*.log
-          if-no-files-found: ignore
-          retention-days: 14
+      # No artifact upload (billed storage); the .so is verified in-job above.
 
   ios:
     name: ios-arm64
@@ -195,21 +160,7 @@ jobs:
           xcrun swiftc -typecheck -import-objc-header include/nativep2p/nativep2p.h \
             platform/ios/NativeP2P.swift > ci-logs/swift-typecheck.log 2>&1 || { cat ci-logs/swift-typecheck.log; echo "::error::SWIFT TYPECHECK: $(head -3 ci-logs/swift-typecheck.log | tr '\n\r' '  ')"; exit 1; }
           echo "swift typecheck OK"
-      - name: Upload iOS core archive
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: nativep2p-ios-arm64
-          path: build-ios/**/libp2p_capi.a
-          if-no-files-found: error
-          retention-days: 30
-      - name: Upload diagnostics
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: diagnostics-ios-arm64
-          path: ci-logs/*.log
-          if-no-files-found: ignore
-          retention-days: 14
+      # No artifact upload (billed storage); the archive is verified in-job above.
 
   sanitizers:
     name: sanitizers-linux
@@ -244,43 +195,3 @@ jobs:
             ./build-san/bin/p2p_tests 2>&1 | tee sanitizer-tests.log | grep -E '"suite":"(all|session_engine|identity_v2|netmap)"'
           test "${PIPESTATUS[0]}" -eq 0
 
-  release:
-    name: release
-    needs: [build, android, ios]
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-22.04
-    permissions:
-      contents: write
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Collect run artifacts
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p release-assets
-          curl -s -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/artifacts?per_page=100" \
-            > artifacts.json
-          jq -r '.artifacts[] | select(.name | startswith("diagnostics") | not) | "\(.id) \(.name)"' artifacts.json > artifact-list.txt
-          cat artifact-list.txt
-          while read -r id name; do
-            curl -sL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/${{ github.repository }}/actions/artifacts/$id/zip" \
-              -o "release-assets/$name.zip"
-          done < artifact-list.txt
-          mkdir -p release-assets/extracted
-          for z in release-assets/*.zip; do unzip -o -q "$z" -d "release-assets/extracted/$(basename "$z" .zip)" || true; done
-          find release-assets/extracted -type f \( -name '*.so' -o -name '*.a' \) -exec cp -n {} release-assets/ \; || true
-          (cd release-assets && find . -maxdepth 1 -type f \( -name '*.zip' -o -name '*.so' -o -name '*.a' \) | sort | xargs -r sha256sum > SHA256SUMS.txt)
-          ls -lh release-assets
-      - name: Create GitHub Release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          gh release create "${{ github.ref_name }}" \
-            --repo "${{ github.repository }}" \
-            --title "NativeP2P ${{ github.ref_name }}" \
-            --generate-notes \
-            release-assets/*.zip release-assets/*.so release-assets/*.a release-assets/SHA256SUMS.txt
