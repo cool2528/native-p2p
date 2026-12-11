@@ -1,5 +1,15 @@
 # 更新记录
 
+## 0.3.1 — 2026-12-11
+
+硬化修复补丁版（`v0.3.0` 已发布且不可变，本版纳入其后 `main` 的两个提交）：
+
+- **QUIC 引擎**：修复 ALPN 线长与服务端选择回调、强制 TLS 1.3 且 SPKI 钉扎仅认叶子非零指纹、ACK 查找改 O(1)、流清理与 uni 流信用补给、轮询调度、`connected()` const 化。
+- **Session/加密/信令**：背压 CAS 原子递减、控制流（流 0）豁免背压、WssRelay 禁用 QUIC、缓冲早期 QUIC Initial 包、broker 非阻塞 poll 与过期驱动唤醒、legacy 分片保守 1000B、`EVP_CIPHER_CTX_reset` 复用、连接/TLS 阶段协作式 `stop_flag`。
+- **传输管理器**：发送线程回收防相同重发时 `std::terminate`；OFFER/续传/收尾落盘移到写盘线程，消除 `part_streams`/位图竞态与网络线程阻塞；大块写入切片防背压死锁；OFFER 预留防 OOM；Merkle 根前置校验；落盘/重命名错误干净处理。
+- **C ABI/构建**：引擎与传输双向 detach 防 UAF；修正 `transfer.h` 文档；要求 OpenSSL 3.5+ 且为 `p2p_sdk_demo` 拷贝 DLL。
+- **测试/CI**：新增传输 T4–T6 回归用例；iOS 模拟器 harness 链接 `p2p_transfer`/`p2p_quic`/ngtcp2。
+
 ## 0.3.0 — 2026-12-11
 
 QUIC 数据面与大文件传输版本（在 `v0.2.1` 基础上演进；`v0.2.x` 已发布版本保持不变）：

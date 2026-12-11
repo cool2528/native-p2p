@@ -18,7 +18,7 @@ NativeP2P 将房间协调、端点认证、ICE、映射预测和消息交换分�
 | ICE 扩展 | [juice_ext.h](../third_party/libjuice/include/juice/juice_ext.h)、[juice_ext.c](../src/juice_ext.c) | 同 socket 观察、初始化 relay-only 策略 |
 | 服务入口 | [signal_main.cpp](../src/signal_main.cpp)、[ice_server_main.cpp](../src/ice_server_main.cpp) | 信令与 STUN/TURN 命令行程序 |
 
-CMake 项目为 `native_p2p 0.2.1`。应用静态模块为 `p2p_strategy`、`p2p_crypto`、`p2p_signaling`、`p2p_sdk`、`p2p_netmap`、`p2p_session`、`p2p_capi`、`p2p_manual`，ICE 链接目标为 `LibJuice::LibJuice`。命令行目标保持 `p2p_peer`、`p2p_signal`、`p2p_ice_server`、`p2p_sdk_demo`、`p2p_tests`、`p2p_prediction_fixture`；Android 构建额外产出 `libnativep2p.so`（`nativep2p` 共享库目标）。
+CMake 项目为 `native_p2p 0.3.1`。应用静态模块为 `p2p_strategy`、`p2p_crypto`、`p2p_signaling`、`p2p_sdk`、`p2p_netmap`、`p2p_session`、`p2p_capi`、`p2p_manual`，ICE 链接目标为 `LibJuice::LibJuice`。命令行目标保持 `p2p_peer`、`p2p_signal`、`p2p_ice_server`、`p2p_sdk_demo`、`p2p_tests`、`p2p_prediction_fixture`；Android 构建额外产出 `libnativep2p.so`（`nativep2p` 共享库目标）。
 
 ## 会话流程
 

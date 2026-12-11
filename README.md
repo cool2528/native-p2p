@@ -4,7 +4,7 @@ NativeP2P 是自主研发的 C++ P2P 连接组件，基于标准协议和开源�
 
 ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libjuice；TLS 与密码算法来自 OpenSSL。依赖来源、修改范围和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
-当前版本为 `0.3.0`（正式发布见 GitHub Releases），CMake 项目名为 `native_p2p`，采用 C++17；项目自有代码为 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
+当前版本为 `0.3.1`（正式发布见 GitHub Releases），CMake 项目名为 `native_p2p`，采用 C++17；项目自有代码为 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
 
 ## 能力与程序
 
