@@ -148,7 +148,7 @@ NativeP2P 核心库 (C++17)
 
 ## 12. 完成状态与仍需外部验证的边界
 
-P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_seconds`）与 broker 可配置空闲超时（`--idle-timeout-seconds`，默认 60s）配合，解决长连接 relay 被空闲踢线；`stream_write` 按在途未确认字节计的背压上限（`stream_queue_limit_bytes`，超限返回失败）；结构化错误码（`SessionError` + `on_error_code` 回调，C ABI 同步透传整数码）；`Session::diagnostics()` 与 C ABI JSON 快照（选路、计数器、ICE 诊断、RTT）；`Session::restart()` 同房间重配对（broker 对重复角色 HELLO 改为踢旧连接并新建房间代次，移动端断线重连受益）；GitHub Actions 新增 ASan/UBSan job；CI 不上传 artifacts（存储单独计费），正式分发需另行以 GitHub Release 附件方式发布（tag 时直传 Release 而非 artifact 中转）。
+P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_seconds`）与 broker 可配置空闲超时（`--idle-timeout-seconds`，默认 60s）配合，解决长连接 relay 被空闲踢线；`stream_write` 按在途未确认字节计的背压上限（`stream_queue_limit_bytes`，超限返回失败）；结构化错误码（`SessionError` + `on_error_code` 回调，C ABI 同步透传整数码）；`Session::diagnostics()` 与 C ABI JSON 快照（选路、计数器、ICE 诊断、RTT）；`Session::restart()` 同房间重配对（broker 对重复角色 HELLO 改为踢旧连接并新建房间代次，移动端断线重连受益）；GitHub Actions 新增 ASan/UBSan job；CI 不上传 artifacts（存储单独计费）；正式分发走 tag 直传 GitHub Release 附件（各 job 构建完直传、`publish-release` job 转正式发布），`v0.2.0-rc.1` 已实测 13 个附件（含五平台包与校验、双 ABI `.so`、iOS `.a`）。
 
 
 

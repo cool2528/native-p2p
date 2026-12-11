@@ -32,7 +32,7 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 
 工作流在推送到 `main`（及 `v*` tag）、`pull_request` 和手动 `workflow_dispatch` 时触发，桌面五平台 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[9 项无信令手动配对验证](scripts/test_manual_pair.py)，并在 job 内生成测试包做解包冒烟测试；另有 Android（双 ABI，构建 `libnativep2p.so` 并校验 JNI 导出）、iOS（arm64 核心库 + Swift 类型检查）与 Linux Sanitizer（ASan/UBSan）job。
 
-**不再上传 Actions artifacts**（存储单独计费）：构建产物只留在各 job 工作区内验证后即弃，不保留下载副本。需要可执行包时，请按下方「本地源码构建」在本地生成。
+**不再上传 Actions artifacts**（存储单独计费）：日常构建产物只留在各 job 工作区内验证后即弃。正式发布走 GitHub Release：推送 `v*` tag 后各 job 把平台包、Android `.so`、iOS 静态库**直传 Release 附件**（不经 artifact 中转），可从仓库的 Releases 页面下载（如 `v0.2.0-rc.1`）；也可按下方「本地源码构建」在本地生成。
 
 包内包含 `bin/` 下的 3 个正式程序、2 个测试程序及原生静态 OpenSSL CLI，以及 `config/openssl.cnf`、许可、文档、`SHA256SUMS.txt` 和 `BUILDINFO.json`；临时 TLS 测试私钥及凭据排除在上传内容外。CI 固定从源码构建 OpenSSL 3.6.3 并静态链接，Windows 使用静态 CRT。
 
