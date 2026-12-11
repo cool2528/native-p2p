@@ -1,5 +1,16 @@
 # 更新记录
 
+## 0.2.1 — 2026-12-11
+
+审计修复补丁版（`v0.2.0` 已发布且不可变，本版在其基础上修复）：
+
+- **安全**：修复 PSK 模式下 `Session::restart()` 因 PSK 配置副本被单次 `run()` 清零而静默降级为全零密钥会话的严重缺陷；PSK 现仅在会话对象销毁时清零，并新增“重启后对全新对端”的回归用例。
+- **正确性**：restart 后背压计数按待发队列重算且 ACK 扣减防下溢；LAN 发现补齐 `SO_BROADCAST`；broker 关闭时保留已排队帧再发错误帧（消除 `PEER_LEFT` 抢跑认证 hello 的竞态）；`WssRelay` 不再误要求 TURN 凭据。
+- **稳定性/扩展**：信令客户端 `wait_socket` 与 broker 统一改用 poll（移除 POSIX `FD_SETSIZE` 上限）；broker 全局队列上限可配置（`--global-queue-frames/--global-queue-bytes`）、HELLO 失败限流表有界淘汰；握手/连接等待响应 `stop()`，停止时不再误报错误。
+- **配额落地**：引擎按实际流量执行 `max_relay_bytes` 并在诊断中暴露 `relay_bytes_transmitted`，超限以协议错误终止中继会话。
+- **绑定**：Android 透传 CA 文件/服务器名/HTTPS 代理与结构化错误码（旧 Listener 回退兼容）；Swift 配置补齐 CA/服务器名/代理，`init/start/restart` 改为 `throws`（源码不兼容变更，调用方需加 `try`）；C ABI 诊断 JSON 转义覆盖控制字符（C ABI `np2p_config_t` 新增尾部回调字段，预编译消费方需重新编译）。
+- **测试**：新增单方 restart 对全新对端、relay 配额、LAN 广播（同机不支持广播投递的平台按 SKIP 记录）回归用例；Android/iOS 模拟器运行时验证进入 CI。
+
 ## 0.2.0 — 2026-12-11
 
 首个正式发布版本（含此前 `v0.2.0-rc.1` 的全部构建与验证，Win/macOS/Linux/Android/iOS 多平台 CI 全绿），主要内容：
