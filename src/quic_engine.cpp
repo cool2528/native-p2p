@@ -22,9 +22,17 @@
 namespace p2p {
 namespace {
 
-constexpr const char *kAlpn = "\x08np2p-q1";
-constexpr std::size_t kAlpnLen = 9;
+constexpr std::uint8_t kAlpnWire[] = {7, 'n', 'p', '2', 'p', '-', 'q', '1'};
 constexpr std::size_t kMaxPacketSize = 1452;
+
+int alpn_select_cb(SSL *, const unsigned char **out, unsigned char *outlen,
+                   const unsigned char *in, unsigned int inlen, void *) {
+    if (SSL_select_next_proto(const_cast<unsigned char **>(out), outlen, kAlpnWire,
+                              static_cast<unsigned int>(sizeof(kAlpnWire)), in,
+                              inlen) != OPENSSL_NPN_NEGOTIATED)
+        return SSL_TLSEXT_ERR_ALERT_FATAL;
+    return SSL_TLSEXT_ERR_OK;
+}
 
 void put_u32_at(std::uint8_t *out, std::uint32_t value) {
     out[0] = static_cast<std::uint8_t>(value >> 24);
@@ -63,6 +71,9 @@ int expected_fp_ex_index() {
 
 int verify_fingerprint_cb(int preverify_ok, X509_STORE_CTX *ctx) {
     (void)preverify_ok; // pinning decides, chain trust does not
+    // Pin strictly against the peer leaf certificate (depth 0).
+    if (X509_STORE_CTX_get_error_depth(ctx) != 0)
+        return 0;
     X509 *cert = X509_STORE_CTX_get_current_cert(ctx);
     if (!cert)
         return 0;
@@ -72,7 +83,7 @@ int verify_fingerprint_cb(int preverify_ok, X509_STORE_CTX *ctx) {
     const auto *expected = ssl ? static_cast<const std::array<std::uint8_t, 32> *>(
                                      SSL_get_ex_data(ssl, expected_fp_ex_index()))
                                : nullptr;
-    if (!expected)
+    if (!expected || std::all_of(expected->begin(), expected->end(), [](std::uint8_t b) { return b == 0; }))
         return 0;
     EVP_PKEY *key = X509_get_pubkey(cert);
     if (!key)
@@ -146,9 +157,10 @@ struct QuicEngine::Impl {
         std::size_t prefix_len = 0;
         bool eof_delivered = false;
     };
-    std::map<std::uint32_t, SendState> senders;     // by app stream id
-    std::map<int64_t, std::uint32_t> app_by_quic;   // quic id -> app id (send side)
-    std::map<int64_t, RecvState> receivers;         // by quic stream id
+    std::map<std::uint32_t, SendState> senders;        // by app stream id
+    std::map<int64_t, std::uint32_t> send_app_by_quic; // quic id -> app id (send side only)
+    std::map<int64_t, RecvState> receivers;            // by quic stream id
+    std::uint32_t rr_cursor = 0;                       // round-robin cursor for app streams > 0
 
     static ngtcp2_conn *get_conn(ngtcp2_crypto_conn_ref *ref) {
         return static_cast<Impl *>(ref->user_data)->conn;
@@ -224,9 +236,12 @@ struct QuicEngine::Impl {
         SSL_CTX_set_verify(ssl_ctx,
                            SSL_VERIFY_PEER | (role == QuicRole::Server ? SSL_VERIFY_FAIL_IF_NO_PEER_CERT : 0),
                            verify_fingerprint_cb);
-        SSL_CTX_set_alpn_protos(ssl_ctx, reinterpret_cast<const unsigned char *>(kAlpn),
-                                static_cast<int>(kAlpnLen));
-        SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_2_VERSION);
+        if (role == QuicRole::Server) {
+            SSL_CTX_set_alpn_select_cb(ssl_ctx, &alpn_select_cb, nullptr);
+        } else {
+            SSL_CTX_set_alpn_protos(ssl_ctx, kAlpnWire, static_cast<unsigned int>(sizeof(kAlpnWire)));
+        }
+        SSL_CTX_set_min_proto_version(ssl_ctx, TLS1_3_VERSION);
     }
 
     // ngtcp2_addr.addr is a pointer into caller-owned storage; wire it to
@@ -308,11 +323,10 @@ struct QuicEngine::Impl {
         if (client) {
             SSL_set_connect_state(ssl);
             SSL_set_tlsext_host_name(ssl, "localhost");
+            SSL_set_alpn_protos(ssl, kAlpnWire, static_cast<unsigned int>(sizeof(kAlpnWire)));
         } else {
             SSL_set_accept_state(ssl);
         }
-        SSL_set_alpn_protos(ssl, reinterpret_cast<const unsigned char *>(kAlpn),
-                            static_cast<int>(kAlpnLen));
         return true;
     }
 
@@ -400,7 +414,6 @@ struct QuicEngine::Impl {
             }
             recv.app_id = get_u32_at(recv.prefix.data());
             recv.header_done = true;
-            impl->app_by_quic[stream_id] = recv.app_id;
         }
         if (datalen > off && impl->cb.on_stream_data) {
             impl->cb.on_stream_data(recv.app_id, Bytes(data + off, data + datalen));
@@ -419,37 +432,74 @@ struct QuicEngine::Impl {
     static int on_acked_stream_data(ngtcp2_conn *, int64_t stream_id, std::uint64_t offset,
                                     std::uint64_t datalen, void *user_data, void *) {
         Impl *impl = from_user(user_data);
+        auto map_it = impl->send_app_by_quic.find(stream_id);
+        if (map_it == impl->send_app_by_quic.end())
+            return 0;
+        const std::uint32_t app_id = map_it->second;
+        auto send_it = impl->senders.find(app_id);
+        if (send_it == impl->senders.end())
+            return 0;
+        SendState &send = send_it->second;
         const std::uint64_t acked_end = offset + datalen;
-        for (auto &[app_id, send] : impl->senders) {
-            (void)app_id;
-            if (send.quic_id != stream_id)
-                continue;
-            send.acked_offset = std::max(send.acked_offset, acked_end);
-            while (!send.inflight.empty()) {
-                Segment &head = send.inflight.front();
-                if (head.start_offset + head.wire.size() > send.acked_offset)
-                    break;
-                const std::size_t payload = head.app_payload_len;
-                const std::uint32_t app = app_id;
-                send.inflight.pop_front();
-                if (impl->cb.on_stream_acked)
-                    impl->cb.on_stream_acked(app, payload);
-            }
-            break;
+        send.acked_offset = std::max(send.acked_offset, acked_end);
+        while (!send.inflight.empty()) {
+            Segment &head = send.inflight.front();
+            if (head.start_offset + head.wire.size() > send.acked_offset)
+                break;
+            const std::size_t payload = head.app_payload_len;
+            send.inflight.pop_front();
+            if (impl->cb.on_stream_acked)
+                impl->cb.on_stream_acked(app_id, payload);
+        }
+        if (send.fin_sent && send.writing.empty() && send.inflight.empty()) {
+            impl->send_app_by_quic.erase(map_it);
+            impl->senders.erase(send_it);
         }
         return 0;
     }
 
-    static int on_stream_close(ngtcp2_conn *, std::uint32_t, int64_t stream_id, std::uint64_t,
+    static int on_stream_close(ngtcp2_conn *conn, std::uint32_t, int64_t stream_id, std::uint64_t,
                                void *user_data, void *) {
         Impl *impl = from_user(user_data);
         auto it = impl->receivers.find(stream_id);
-        if (it != impl->receivers.end() && it->second.header_done && !it->second.eof_delivered) {
-            it->second.eof_delivered = true;
-            if (impl->cb.on_stream_eof)
-                impl->cb.on_stream_eof(it->second.app_id);
+        if (it != impl->receivers.end()) {
+            const bool deliver_eof = it->second.header_done && !it->second.eof_delivered;
+            const std::uint32_t app_id = it->second.app_id;
+            impl->receivers.erase(it);
+            // Replenish the peer's unidirectional stream credit so long-lived
+            // sessions sending >100k chunk streams never hit STREAM_ID_BLOCKED.
+            ngtcp2_conn_extend_max_streams_uni(conn, 1);
+            if (deliver_eof && impl->cb.on_stream_eof)
+                impl->cb.on_stream_eof(app_id);
+        }
+        auto map_it = impl->send_app_by_quic.find(stream_id);
+        if (map_it != impl->send_app_by_quic.end()) {
+            const std::uint32_t app_id = map_it->second;
+            impl->send_app_by_quic.erase(map_it);
+            auto send_it = impl->senders.find(app_id);
+            if (send_it != impl->senders.end()) {
+                // Release backpressure for any unacked/unsent payload bytes if
+                // the stream was reset/closed prematurely (ngtcp2 will not fire
+                // acked_stream_data_offset after stream_close).
+                std::size_t unreleased = 0;
+                for (const auto &seg : send_it->second.inflight)
+                    unreleased += seg.app_payload_len;
+                for (const auto &seg : send_it->second.writing)
+                    unreleased += seg.app_payload_len;
+                impl->senders.erase(send_it);
+                if (unreleased > 0 && impl->cb.on_stream_acked)
+                    impl->cb.on_stream_acked(app_id, unreleased);
+            }
         }
         return 0;
+    }
+
+    void sync_connected() {
+        if (!connected_flag && conn && ngtcp2_conn_get_handshake_completed(conn)) {
+            connected_flag = true;
+            if (cb.on_connected)
+                cb.on_connected();
+        }
     }
 };
 
@@ -517,6 +567,8 @@ bool QuicEngine::stream_write(std::uint32_t app_stream_id, const Bytes &data) {
     if (impl.failed)
         return false;
     Impl::SendState &send = impl.senders[app_stream_id];
+    if (send.fin_requested)
+        return false; // stream already closed for writing
     Bytes wire;
     std::size_t payload_len = data.size();
     if (send.next_offset == 0) {
@@ -579,14 +631,34 @@ void QuicEngine::pump(std::uint64_t now_ns) {
     for (int iter = 0; iter < 10000; ++iter) {
         Impl::SendState *picked = nullptr;
         std::uint32_t picked_app = 0;
-        for (auto &[app_id, send] : impl.senders) {
-            if (send.head_blocked)
-                continue;
-            if (!send.writing.empty() || (send.fin_requested && !send.fin_sent)) {
-                picked = &send;
-                picked_app = app_id;
-                break;
+        auto is_runnable = [](const Impl::SendState &s) {
+            return !s.head_blocked && (!s.writing.empty() || (s.fin_requested && !s.fin_sent));
+        };
+        // Prioritize stream 0 (control stream) so CANCEL/DONE/NACK are never
+        // starved behind bulk data streams; round-robin all other streams.
+        if (auto it0 = impl.senders.find(0); it0 != impl.senders.end() && is_runnable(it0->second)) {
+            picked = &it0->second;
+            picked_app = 0;
+        } else if (!impl.senders.empty()) {
+            auto start = impl.senders.upper_bound(impl.rr_cursor);
+            for (auto it = start; it != impl.senders.end(); ++it) {
+                if (it->first != 0 && is_runnable(it->second)) {
+                    picked = &it->second;
+                    picked_app = it->first;
+                    break;
+                }
             }
+            if (!picked) {
+                for (auto it = impl.senders.begin(); it != start; ++it) {
+                    if (it->first != 0 && is_runnable(it->second)) {
+                        picked = &it->second;
+                        picked_app = it->first;
+                        break;
+                    }
+                }
+            }
+            if (picked)
+                impl.rr_cursor = picked_app;
         }
         ngtcp2_ssize pdatalen = -1;
         ngtcp2_ssize nwrite = 0;
@@ -605,7 +677,7 @@ void QuicEngine::pump(std::uint64_t now_ns) {
                     goto pump_done;
                 }
                 picked->quic_id = sid;
-                impl.app_by_quic[sid] = picked_app;
+                impl.send_app_by_quic[sid] = picked_app;
             }
             const std::uint8_t *data_ptr = nullptr;
             std::size_t data_len = 0;
@@ -632,7 +704,7 @@ void QuicEngine::pump(std::uint64_t now_ns) {
                         picked->write_offset_in_head = 0;
                     }
                 }
-                if ((flags & NGTCP2_WRITE_STREAM_FLAG_FIN) && pdatalen == 0)
+                if ((flags & NGTCP2_WRITE_STREAM_FLAG_FIN) && nwrite > 0 && pdatalen == 0)
                     picked->fin_sent = true;
                 emitted = nwrite > 0;
             }
@@ -657,21 +729,12 @@ void QuicEngine::pump(std::uint64_t now_ns) {
             continue; // handshake/ack work may remain
     }
 pump_done:
+    impl.sync_connected();
     if (emitted_any && !impl.failed)
         ngtcp2_conn_update_pkt_tx_time(impl.conn, now_ns);
 }
 
-bool QuicEngine::connected() const {
-    if (impl_->connected_flag)
-        return true;
-    if (impl_->conn && ngtcp2_conn_get_handshake_completed(impl_->conn)) {
-        impl_->connected_flag = true;
-        if (impl_->cb.on_connected)
-            impl_->cb.on_connected();
-        return true;
-    }
-    return false;
-}
+bool QuicEngine::connected() const { return impl_->connected_flag; }
 bool QuicEngine::failed() const { return impl_->failed; }
 
 QuicStats QuicEngine::stats() const {

@@ -32,8 +32,8 @@ typedef struct {
 } np2p_transfer_config_t;
 
 np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer_config_t *config);
-// NULL on error (np2p_last_error() describes it). Creating a second transfer
-// on the same engine replaces (destroys) the previous one.
+// NULL on error (np2p_last_error() describes it). Only one transfer manager may
+// be attached to an engine at a time; a second attach fails with NULL.
 void np2p_transfer_destroy(np2p_transfer_t *transfer);
 // Returns the transfer id (nonzero) or 0 on error. Hashing the file happens
 // synchronously before the background send starts.

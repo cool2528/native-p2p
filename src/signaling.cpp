@@ -228,13 +228,16 @@ bool numeric_address(const std::string& host) noexcept {
            inet_pton(AF_INET6, host.c_str(), &ipv6) == 1;
 }
 
-bool wait_socket(Socket fd, bool write, Time deadline) {
+bool wait_socket(Socket fd, bool write, Time deadline,
+                 const std::atomic<bool>* stop_flag = nullptr) {
     // poll/WSAPoll only: no FD_SETSIZE ceiling for high-fd processes.
     for (;;) {
+        if (stop_flag && stop_flag->load()) return false;
         const auto now = Clock::now();
         if (now >= deadline) return false;
         const auto left_ms = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
-        const int timeout_ms = left_ms > 1000000 ? 1000000 : static_cast<int>(left_ms);
+        int timeout_ms = left_ms > 1000000 ? 1000000 : static_cast<int>(left_ms);
+        if (stop_flag && timeout_ms > 100) timeout_ms = 100;
         pollfd pfd{fd, static_cast<short>(write ? POLLOUT : POLLIN), 0};
 #ifdef _WIN32
         const int result = ::WSAPoll(&pfd, 1, timeout_ms);
@@ -242,7 +245,10 @@ bool wait_socket(Socket fd, bool write, Time deadline) {
         const int result = ::poll(&pfd, 1, timeout_ms);
 #endif
         if (result > 0) return pfd.revents != 0;
-        if (result == 0) return false;
+        if (result == 0) {
+            if (stop_flag) continue; // re-check stop_flag and deadline
+            return false;
+        }
         if (!interrupted(socket_error())) throw std::runtime_error("Socket poll failed");
     }
 }
@@ -431,7 +437,8 @@ struct Framer {
     }
 };
 
-Socket connect_tcp(const std::string& host, std::uint16_t port, Time deadline) {
+Socket connect_tcp(const std::string& host, std::uint16_t port, Time deadline,
+                   const std::atomic<bool>* stop_flag = nullptr) {
     addrinfo hints{};
     hints.ai_socktype = SOCK_STREAM;
     hints.ai_protocol = IPPROTO_TCP;
@@ -443,6 +450,7 @@ Socket connect_tcp(const std::string& host, std::uint16_t port, Time deadline) {
         throw std::runtime_error("Signaling host resolution failed");
     const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owner(addresses, freeaddrinfo);
     for (auto* address = addresses; address && Clock::now() < deadline; address = address->ai_next) {
+        if (stop_flag && stop_flag->load()) throw std::runtime_error("Signaling connect cancelled");
         OwnedSocket socket(::socket(address->ai_family, address->ai_socktype, address->ai_protocol));
         if (socket.fd == kInvalidSocket) continue;
         configure_socket(socket.fd);
@@ -450,7 +458,7 @@ Socket connect_tcp(const std::string& host, std::uint16_t port, Time deadline) {
             return socket.release();
         const int error = socket_error();
         if (!would_block(error) && !interrupted(error)) continue;
-        if (!wait_socket(socket.fd, true, deadline)) break;
+        if (!wait_socket(socket.fd, true, deadline, stop_flag)) break;
         int connect_error = 0;
         SockLen length = static_cast<SockLen>(sizeof(connect_error));
         if (getsockopt(socket.fd, SOL_SOCKET, SO_ERROR,
@@ -461,11 +469,12 @@ Socket connect_tcp(const std::string& host, std::uint16_t port, Time deadline) {
 }
 
 Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline,
-                      const std::string& https_proxy) {
+                      const std::string& https_proxy,
+                      const std::atomic<bool>* stop_flag = nullptr) {
     if (https_proxy.empty())
-        return connect_tcp(host, port, deadline);
+        return connect_tcp(host, port, deadline, stop_flag);
     const Endpoint proxy = endpoint(https_proxy); // throws on malformed proxy
-    OwnedSocket tunnel(connect_tcp(proxy.host, proxy.port, deadline));
+    OwnedSocket tunnel(connect_tcp(proxy.host, proxy.port, deadline, stop_flag));
     const std::string authority =
         (host.find(':') == std::string::npos ? host : "[" + host + "]") + ":" + std::to_string(port);
     const std::string request = "CONNECT " + authority +
@@ -473,6 +482,7 @@ Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline
                                 "\r\nProxy-Connection: keep-alive\r\n\r\n";
     std::size_t sent = 0;
     while (sent < request.size()) {
+        if (stop_flag && stop_flag->load()) throw std::runtime_error("Proxy CONNECT cancelled");
         const int rc = raw_write(tunnel.fd, request.data() + sent,
                                  static_cast<int>(request.size() - sent));
         if (rc > 0) {
@@ -480,16 +490,17 @@ Socket connect_socket(const std::string& host, std::uint16_t port, Time deadline
             continue;
         }
         const int error = socket_error();
-        if ((would_block(error) || interrupted(error)) && wait_socket(tunnel.fd, true, deadline))
+        if ((would_block(error) || interrupted(error)) && wait_socket(tunnel.fd, true, deadline, stop_flag))
             continue;
         throw std::runtime_error("Proxy CONNECT write failed");
     }
     std::string response;
     char buffer[1024];
     while (response.find("\r\n\r\n") == std::string::npos) {
+        if (stop_flag && stop_flag->load()) throw std::runtime_error("Proxy CONNECT cancelled");
         if (response.size() > 16384 || Clock::now() >= deadline)
             throw std::runtime_error("Proxy CONNECT timed out");
-        if (!wait_socket(tunnel.fd, false, deadline))
+        if (!wait_socket(tunnel.fd, false, deadline, stop_flag))
             throw std::runtime_error("Proxy CONNECT timed out");
         const int rc = raw_read(tunnel.fd, buffer, sizeof(buffer));
         if (rc > 0) {
@@ -982,7 +993,8 @@ struct SignalChannel::Impl {
         if (config.plain && !config.https_proxy.empty())
             throw std::invalid_argument("HTTPS proxy requires TLS signaling");
         const auto deadline = Clock::now() + Millis(timeout_ms);
-        transport.fd = connect_socket(config.host, config.port, deadline, config.https_proxy);
+        transport.fd = connect_socket(config.host, config.port, deadline, config.https_proxy,
+                                      config.stop_flag);
         if (config.plain) { transport.handshake_done = true; return; }
         context = make_context(false);
         SSL_CTX_set_verify(context.get(), SSL_VERIFY_PEER, nullptr);
@@ -1005,10 +1017,12 @@ struct SignalChannel::Impl {
         if (!numeric_address(name) && SSL_set_tlsext_host_name(transport.ssl, name.c_str()) != 1)
             throw std::runtime_error("Setting TLS server name indication failed");
         for (;;) {
+            if (config.stop_flag && config.stop_flag->load())
+                throw std::runtime_error("TLS handshake cancelled");
             if (Clock::now() >= deadline) throw std::runtime_error("TLS handshake timed out");
             const Io result = transport.handshake();
             if (result == Io::done) break;
-            if (!wait_socket(transport.fd, result == Io::want_write, deadline))
+            if (!wait_socket(transport.fd, result == Io::want_write, deadline, config.stop_flag))
                 throw std::runtime_error("TLS handshake timed out");
         }
         if (SSL_get_verify_result(transport.ssl) != X509_V_OK)

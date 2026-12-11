@@ -319,6 +319,7 @@ Bytes SessionCipher::seal(std::uint8_t channel, const Bytes &plain) {
     std::array<std::uint8_t, 12> iv{'p', '2', channel, out[6]};
     std::copy_n(out.begin() + 8, 8, iv.begin() + 4);
     EVP_CIPHER_CTX *ctx = ctx_;
+    require(EVP_CIPHER_CTX_reset(ctx), "AES-GCM reset failed");
     require(EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
             "AES-GCM init failed");
     require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr), "AES-GCM IV failed");
@@ -355,6 +356,7 @@ std::optional<Bytes> SessionCipher::open(std::uint8_t channel, const Bytes &pack
     std::array<std::uint8_t, 12> iv{'p', '2', channel, packet[6]};
     std::copy_n(packet.begin() + 8, 8, iv.begin() + 4);
     EVP_CIPHER_CTX *ctx = ctx_;
+    require(EVP_CIPHER_CTX_reset(ctx), "AES-GCM decrypt reset failed");
     require(EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), nullptr, nullptr, nullptr),
             "AES-GCM decrypt init failed");
     require(EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, 12, nullptr),

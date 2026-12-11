@@ -409,6 +409,104 @@ int run_transfer_tests() {
         np2p_engine_destroy(answer);
     }
 
+    // --- T4: re-sending identical file content + empty file twice + QUIC active check ---
+    {
+        PairState state;
+        const auto dir = scratch_dir("t4");
+        const auto src_dir = dir / "src";
+        const auto dst_dir = dir / "dst";
+        std::filesystem::create_directories(src_dir);
+        std::filesystem::create_directories(dst_dir);
+        write_pattern_file(src_dir / "same.bin", 120000, 19);
+        Pair pair = make_pair("xfer-4", broker_port, dst_dir, 32768, state);
+        check(wait_until([&] { return pair.offer->diagnostics().data_plane == "quic-v1"; }, 10),
+              "QUIC data plane did not activate on Auto pair");
+        // Send same file twice sequentially (same tid): must not terminate on thread reuse
+        // and must overwrite the existing destination cleanly.
+        for (int round = 1; round <= 2; ++round) {
+            check(pair.offer_tm->send_file((src_dir / "same.bin").string()) != 0,
+                  "repeat send_file failed");
+            check(wait_until([&] { return state.recv_completed.load() == round; }, 30),
+                  "repeat transfer did not complete on receiver");
+            check(wait_until([&] { return state.send_completed.load() == round; }, 15),
+                  "repeat transfer did not complete on sender");
+            check(read_all(dst_dir / "same.bin") == read_all(src_dir / "same.bin"),
+                  "repeat transferred file content mismatch");
+        }
+        teardown(pair);
+    }
+
+    // --- T5: chunk_size larger than session stream_queue_limit_bytes (sliced writes, no deadlock) ---
+    {
+        PairState state;
+        const auto dir = scratch_dir("t5");
+        const auto src_dir = dir / "src";
+        const auto dst_dir = dir / "dst";
+        std::filesystem::create_directories(src_dir);
+        std::filesystem::create_directories(dst_dir);
+        write_pattern_file(src_dir / "chunked.bin", 600000, 77);
+
+        auto ocfg_s = broker_config("xfer-5", true, broker_port);
+        auto acfg_s = broker_config("xfer-5", false, broker_port);
+        ocfg_s.stream_queue_limit_bytes = 256u * 1024; // smaller than 512 KiB chunk_size below
+        Session offer{ocfg_s, SessionCallbacks{}};
+        Session answer{acfg_s, SessionCallbacks{}};
+
+        TransferConfig ocfg;
+        ocfg.chunk_size = 512u * 1024;
+        TransferCallbacks ocb;
+        ocb.on_complete = [&](std::uint64_t, const std::string &, const std::string &) {
+            ++state.send_completed;
+        };
+        ocb.on_error = [&](std::uint64_t, const std::string &) { ++state.send_errors; };
+
+        TransferConfig acfg;
+        acfg.save_dir = dst_dir.string();
+        acfg.chunk_size = 512u * 1024;
+        TransferCallbacks acb;
+        acb.on_complete = [&](std::uint64_t, const std::string &, const std::string &) {
+            ++state.recv_completed;
+        };
+        acb.on_error = [&](std::uint64_t, const std::string &) { ++state.recv_errors; };
+
+        TransferManager offer_tm(offer, ocfg, std::move(ocb));
+        TransferManager answer_tm(answer, acfg, std::move(acb));
+        offer.start();
+        answer.start();
+        check(wait_until([&] { return offer.connected() && answer.connected(); }, 15),
+              "T5 sessions did not connect");
+        check(offer_tm.send_file((src_dir / "chunked.bin").string()) != 0, "T5 send_file failed");
+        check(wait_until([&] { return state.recv_completed.load() == 1; }, 45),
+              "T5 large-chunk transfer did not complete on receiver");
+        check(wait_until([&] { return state.send_completed.load() == 1; }, 15),
+              "T5 large-chunk transfer did not complete on sender");
+        check(read_all(dst_dir / "chunked.bin") == read_all(src_dir / "chunked.bin"),
+              "T5 content mismatch");
+        offer.stop();
+        answer.stop();
+    }
+
+    // --- T6: C ABI engine-before-transfer teardown does not UAF ---
+    {
+        const std::string psk_hex(64, 'b');
+        np2p_config_t cfg{};
+        cfg.signal_host = "127.0.0.1";
+        cfg.signal_port = broker_port;
+        cfg.signal_plain = 1;
+        cfg.room = "xfer-teardown";
+        cfg.offer = 1;
+        cfg.psk_hex = psk_hex.c_str();
+        np2p_engine_t *engine = np2p_engine_create(&cfg);
+        check(engine != nullptr, "T6 engine create failed");
+        np2p_transfer_config_t tcfg{};
+        np2p_transfer_t *xfer = np2p_transfer_create(engine, &tcfg);
+        check(xfer != nullptr, "T6 transfer create failed");
+        // Reverse destruction order: engine first, then transfer handle.
+        np2p_engine_destroy(engine);
+        check(np2p_transfer_cancel(xfer, 1) == -1, "T6 cancel on detached transfer succeeded");
+        np2p_transfer_destroy(xfer);
+    }
+
     std::cout << "{\"suite\":\"transfer\",\"status\":\"PASS\",\"checks\":" << checks << "}" << std::endl;
     return 0;
 }

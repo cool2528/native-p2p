@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -26,6 +27,8 @@ public:
         std::string ca_file;
         std::string server_name;
         int timeout_ms = 10000;
+        // Optional cooperative cancellation flag polled during connect/TLS handshake.
+        const std::atomic<bool>* stop_flag = nullptr;
     };
 
     explicit SignalChannel(const Config&);

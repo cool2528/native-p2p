@@ -31,6 +31,7 @@ struct np2p_engine {
     std::unique_ptr<p2p::Session> session;
     // Declared after session so it is destroyed first (it references it).
     std::unique_ptr<p2p::TransferManager> transfer;
+    np2p_transfer *transfer_handle = nullptr; // non-owning backlink to detach on engine destroy
     np2p_config_t cfg; // shallow copy of function pointers + user (strings owned by SessionConfig)
 };
 
@@ -210,6 +211,10 @@ void np2p_engine_destroy(np2p_engine_t *engine) {
     if (!engine)
         return;
     engine->transfer.reset(); // must precede the session it references
+    if (engine->transfer_handle) {
+        engine->transfer_handle->engine = nullptr;
+        engine->transfer_handle = nullptr;
+    }
     if (engine->session)
         engine->session->stop();
     delete engine;
@@ -290,6 +295,7 @@ np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer
                 raw_transfer->cfg.on_error(raw_transfer->cfg.user, tid, error.c_str());
             };
         engine->transfer = std::make_unique<p2p::TransferManager>(*engine->session, std::move(cfg), std::move(cb));
+        engine->transfer_handle = transfer.get();
         return transfer.release();
     } catch (const std::exception &e) {
         fail_with(e.what());
@@ -300,8 +306,11 @@ np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer
 void np2p_transfer_destroy(np2p_transfer_t *transfer) {
     if (!transfer)
         return;
-    if (transfer->engine)
+    if (transfer->engine) {
         transfer->engine->transfer.reset();
+        transfer->engine->transfer_handle = nullptr;
+        transfer->engine = nullptr;
+    }
     delete transfer;
 }
 

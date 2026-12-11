@@ -223,10 +223,25 @@ struct TransferManager::Impl {
         std::uint64_t last_progress_bytes = 0;
         double speed_bps = 0;
     };
+    struct RecvOffer {
+        std::uint64_t tid = 0;
+        std::uint64_t total = 0;
+        std::uint32_t chunk_size = 0;
+        std::uint64_t chunk_count = 0;
+        Hash root{};
+        std::string name;
+        std::vector<Hash> chunk_hashes;
+    };
     struct WriteJob {
+        enum class Kind { Offer, Chunk } kind = Kind::Chunk;
+        RecvOffer offer;
         std::uint64_t tid = 0;
         std::uint64_t chunk_index = 0;
         Bytes data;
+    };
+    struct SenderThreadEntry {
+        std::shared_ptr<std::atomic<bool>> finished = std::make_shared<std::atomic<bool>>(false);
+        std::thread thread;
     };
     struct InStream {
         enum class Mode { Undecided, Host, Transfer, Drop } mode = Mode::Undecided;
@@ -243,7 +258,7 @@ struct TransferManager::Impl {
     std::map<std::uint64_t, std::shared_ptr<RecvTransfer>> receives;
     std::map<std::uint32_t, InStream> instreams; // session worker thread only
     Bytes ctrl_rx;                                // session worker thread only
-    std::map<std::uint64_t, std::thread> sender_threads; // keyed by transfer id
+    std::vector<SenderThreadEntry> sender_threads; // guarded by mutex; completed entries reaped on send_file
 
     std::thread writer_thread;
     std::deque<WriteJob> write_queue;
@@ -309,14 +324,32 @@ struct TransferManager::Impl {
         write_space_cv.notify_all();
         if (writer_thread.joinable())
             writer_thread.join();
-        std::map<std::uint64_t, std::thread> threads;
+        std::vector<SenderThreadEntry> threads;
         {
             std::lock_guard<std::mutex> lock(mutex);
             threads.swap(sender_threads);
         }
-        for (auto &[id, thread] : threads)
-            if (thread.joinable())
-                thread.join();
+        for (auto &entry : threads)
+            if (entry.thread.joinable())
+                entry.thread.join();
+    }
+
+    void reap_finished_senders() {
+        std::vector<std::thread> to_join;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            for (auto it = sender_threads.begin(); it != sender_threads.end();) {
+                if (it->finished->load()) {
+                    to_join.push_back(std::move(it->thread));
+                    it = sender_threads.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+        }
+        for (auto &t : to_join)
+            if (t.joinable())
+                t.join();
     }
 
     // ---------- control channel ----------
@@ -435,19 +468,33 @@ struct TransferManager::Impl {
             return;
         }
         {
-            // Bounded queue (32 MiB): the Session worker blocks here when the
-            // disk writer falls behind, which propagates backpressure to the
-            // sender through the transport instead of buffering unboundedly.
+            // Bounded queue (64 MiB): wait briefly for disk headroom; if the
+            // disk writer is severely behind, NACK this chunk instead of
+            // stalling the Session network thread (which must keep pumping
+            // QUIC ACKs, ICE consent, and CANCEL frames).
             std::unique_lock<std::mutex> lock(write_mutex);
-            constexpr std::uint64_t kMaxWriteQueueBytes = 32ull * 1024 * 1024;
-            write_space_cv.wait(lock, [&] {
+            constexpr std::uint64_t kMaxWriteQueueBytes = 64ull * 1024 * 1024;
+            const bool space_ok = write_space_cv.wait_for(lock, std::chrono::milliseconds(50), [&] {
                 return stopping.load() ||
                        write_queue_bytes + in.buffer.size() <= kMaxWriteQueueBytes || write_queue.empty();
             });
             if (stopping.load())
                 return;
+            if (!space_ok) {
+                lock.unlock();
+                Bytes payload;
+                put_u64(payload, in.tid);
+                put_u64(payload, in.chunk_index);
+                send_control(6, payload); // NACK: slow-disk backpressure
+                return;
+            }
             write_queue_bytes += in.buffer.size();
-            write_queue.push_back(WriteJob{in.tid, in.chunk_index, std::move(in.buffer)});
+            WriteJob job;
+            job.kind = WriteJob::Kind::Chunk;
+            job.tid = in.tid;
+            job.chunk_index = in.chunk_index;
+            job.data = std::move(in.buffer);
+            write_queue.push_back(std::move(job));
         }
         write_cv.notify_one();
     }
@@ -475,15 +522,18 @@ struct TransferManager::Impl {
         }
     }
 
-    struct RecvOffer {
-        std::uint64_t tid = 0;
-        std::uint64_t total = 0;
-        std::uint32_t chunk_size = 0;
-        std::uint64_t chunk_count = 0;
-        Hash root{};
-        std::string name;
-        std::vector<Hash> chunk_hashes;
-    };
+    void enqueue_offer(RecvOffer offer) {
+        // Offload all disk I/O (resume re-hashing, resize_file, finalize) to
+        // writer_thread so the Session network thread never stalls on disk.
+        {
+            std::lock_guard<std::mutex> lock(write_mutex);
+            WriteJob job;
+            job.kind = WriteJob::Kind::Offer;
+            job.offer = std::move(offer);
+            write_queue.push_back(std::move(job));
+        }
+        write_cv.notify_one();
+    }
 
     void persist_state(const std::shared_ptr<RecvTransfer> &recv) {
         Bytes out{'N', 'P', '2', 'P', 'S', '1'};
@@ -554,19 +604,24 @@ struct TransferManager::Impl {
             return;
         }
         {
-            // Duplicate OFFER for an in-progress transfer: just re-send the
-            // current bitmap instead of resetting receiver state.
-            std::shared_ptr<RecvTransfer> existing;
+            // Duplicate OFFER for an in-progress transfer: snapshot bitmap under
+            // mutex so we never race with writer_loop mutations.
+            Bytes bitmap_copy;
+            std::uint64_t existing_tid = 0;
+            bool found_existing = false;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 auto it = receives.find(offer.tid);
-                if (it != receives.end())
-                    existing = it->second;
+                if (it != receives.end()) {
+                    existing_tid = it->second->tid;
+                    bitmap_copy = it->second->bitmap;
+                    found_existing = true;
+                }
             }
-            if (existing) {
+            if (found_existing) {
                 Bytes payload;
-                put_u64(payload, existing->tid);
-                payload.insert(payload.end(), existing->bitmap.begin(), existing->bitmap.end());
+                put_u64(payload, existing_tid);
+                payload.insert(payload.end(), bitmap_copy.begin(), bitmap_copy.end());
                 send_control(2, payload); // RESUME_BITMAP
                 return;
             }
@@ -627,10 +682,27 @@ struct TransferManager::Impl {
             return;
         }
         if (!loaded) {
-            // Accepted: create/truncate the pre-sized part file now.
+            // Accepted: create/truncate and pre-size the part file now.
             std::ofstream part(recv->part_path, std::ios::binary | std::ios::trunc);
+            if (!part) {
+                Bytes payload;
+                put_u64(payload, offer.tid);
+                send_control(3, payload);
+                if (cb.on_error)
+                    cb.on_error(recv->tid, "cannot create part file");
+                return;
+            }
             part.close();
             std::filesystem::resize_file(recv->part_path, offer.total, ec);
+            if (ec) {
+                std::filesystem::remove(recv->part_path, ec);
+                Bytes payload;
+                put_u64(payload, offer.tid);
+                send_control(3, payload);
+                if (cb.on_error)
+                    cb.on_error(recv->tid, "cannot pre-size part file");
+                return;
+            }
         }
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -669,15 +741,12 @@ struct TransferManager::Impl {
     }
 
     void finalize_receive(const std::shared_ptr<RecvTransfer> &recv) {
-        // Runs on the writer thread.
-        {
-            std::lock_guard<std::mutex> lock(write_mutex);
-            auto it = part_streams.find(recv->tid);
-            if (it != part_streams.end()) {
-                it->second.flush();
-                it->second.close();
-                part_streams.erase(it);
-            }
+        // Strictly runs on writer_thread (exclusive owner of part_streams).
+        auto it = part_streams.find(recv->tid);
+        if (it != part_streams.end()) {
+            it->second.flush();
+            it->second.close();
+            part_streams.erase(it);
         }
         bool ok = false;
         Hash full_sha{};
@@ -693,28 +762,65 @@ struct TransferManager::Impl {
             }
             full_sha = hasher.finish();
             const auto root = merkle_root(recv->chunk_hashes);
-            ok = hash_first_u64(full_sha) == recv->tid && root == recv->root;
+            std::uint64_t expected_tid = hash_first_u64(full_sha);
+            if (expected_tid == 0)
+                expected_tid = 1;
+            ok = expected_tid == recv->tid && root == recv->root;
         } catch (...) {
             ok = false;
+        }
+        std::string error_reason = "final integrity verification failed";
+        if (ok) {
+            std::error_code ec;
+            std::filesystem::rename(recv->part_path, recv->final_path, ec);
+            if (ec) {
+                // On Windows, replacing an existing file can fail; remove and retry once.
+                std::error_code rm_ec;
+                std::filesystem::remove(recv->final_path, rm_ec);
+                ec.clear();
+                std::filesystem::rename(recv->part_path, recv->final_path, ec);
+            }
+            if (ec) {
+                ok = false;
+                error_reason = "cannot move verified file to final path: " + ec.message();
+            } else {
+                std::error_code st_ec;
+                std::filesystem::remove(recv->state_path, st_ec);
+            }
         }
         Bytes done_payload;
         put_u64(done_payload, recv->tid);
         done_payload.push_back(ok ? 1 : 0);
         send_control(5, done_payload);
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            receives.erase(recv->tid);
+        }
         if (ok) {
-            std::error_code ec;
-            std::filesystem::rename(recv->part_path, recv->final_path, ec);
-            if (!ec)
-                std::filesystem::remove(recv->state_path, ec);
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                receives.erase(recv->tid);
-            }
             if (cb.on_complete)
                 cb.on_complete(recv->tid, recv->final_path.string(), to_hex(full_sha));
         } else if (cb.on_error) {
-            cb.on_error(recv->tid, "final integrity verification failed");
+            cb.on_error(recv->tid, error_reason);
         }
+    }
+
+    void fail_receive_disk(const std::shared_ptr<RecvTransfer> &recv, const std::string &reason) {
+        auto it = part_streams.find(recv->tid);
+        if (it != part_streams.end()) {
+            it->second.close();
+            part_streams.erase(it);
+        }
+        recv->cancelled = true;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            receives.erase(recv->tid);
+        }
+        Bytes done_payload;
+        put_u64(done_payload, recv->tid);
+        done_payload.push_back(0);
+        send_control(5, done_payload);
+        if (cb.on_error)
+            cb.on_error(recv->tid, reason);
     }
 
     void writer_loop() {
@@ -727,9 +833,14 @@ struct TransferManager::Impl {
                     return;
                 job = std::move(write_queue.front());
                 write_queue.pop_front();
-                write_queue_bytes -= job.data.size();
+                if (job.kind == WriteJob::Kind::Chunk)
+                    write_queue_bytes -= job.data.size();
             }
             write_space_cv.notify_all();
+            if (job.kind == WriteJob::Kind::Offer) {
+                handle_offer(job.offer);
+                continue;
+            }
             std::shared_ptr<RecvTransfer> recv;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -742,14 +853,18 @@ struct TransferManager::Impl {
             std::ofstream &part = part_streams[job.tid];
             if (!part.is_open())
                 part.open(recv->part_path, std::ios::binary | std::ios::in | std::ios::out);
-            if (!part)
+            if (!part) {
+                fail_receive_disk(recv, "cannot open part file for writing");
                 continue;
+            }
             part.seekp(static_cast<std::streamoff>(job.chunk_index * recv->chunk_size));
             part.write(reinterpret_cast<const char *>(job.data.data()),
                        static_cast<std::streamsize>(job.data.size()));
             part.flush();
-            if (!part)
+            if (!part) {
+                fail_receive_disk(recv, "disk write failed");
                 continue;
+            }
             bool finished = false;
             double speed = 0;
             std::uint64_t verified = 0;
@@ -853,10 +968,18 @@ struct TransferManager::Impl {
             if (static_cast<std::size_t>(file.gcount()) != len)
                 return false;
             const std::uint32_t app_stream = next_app_stream_++;
-            while (!session.stream_write(app_stream, framed)) {
-                if (send->cancelled || stopping.load())
-                    return false;
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            // Slice writes to <=256 KiB so chunks larger than the session's
+            // stream_queue_limit_bytes (e.g. 16 MiB chunk vs 8 MiB limit) never
+            // deadlock against backpressure.
+            constexpr std::size_t kWriteSlice = 256u * 1024;
+            for (std::size_t slice_off = 0; slice_off < framed.size(); slice_off += kWriteSlice) {
+                const std::size_t slice_len = std::min<std::size_t>(kWriteSlice, framed.size() - slice_off);
+                Bytes piece(framed.begin() + slice_off, framed.begin() + slice_off + slice_len);
+                while (!session.stream_write(app_stream, piece)) {
+                    if (send->cancelled || stopping.load())
+                        return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                }
             }
             (void)session.stream_close(app_stream);
             return true;
@@ -925,11 +1048,21 @@ struct TransferManager::Impl {
                 offer.total == 0 ? 0 : (offer.total + offer.chunk_size - 1) / offer.chunk_size;
             if (expected_count != offer.chunk_count)
                 return;
+            // Guard against malicious OFFER claiming huge chunk_count before reserving memory.
+            const std::size_t remaining = r.size - r.pos;
+            if (offer.chunk_count > remaining / 32)
+                return;
             offer.chunk_hashes.reserve(static_cast<std::size_t>(offer.chunk_count));
             for (std::uint64_t i = 0; i < offer.chunk_count; ++i)
                 offer.chunk_hashes.push_back(r.hash());
             r.done();
-            handle_offer(offer);
+            if (merkle_root(offer.chunk_hashes) != offer.root) {
+                Bytes payload;
+                put_u64(payload, offer.tid);
+                send_control(3, payload); // REJECT inconsistent manifest immediately
+                return;
+            }
+            enqueue_offer(std::move(offer));
             break;
         }
         case 2: { // RESUME_BITMAP
@@ -1110,7 +1243,10 @@ std::uint64_t TransferManager::send_file(const std::string &path) {
             break;
     }
     const Hash full_sha = full.finish();
-    const std::uint64_t tid = hash_first_u64(full_sha);
+    std::uint64_t tid = hash_first_u64(full_sha);
+    if (tid == 0)
+        tid = 1; // 0 is reserved as the error sentinel
+    impl_->reap_finished_senders();
     const std::string name = std::filesystem::path(path).filename().string();
     if (name.size() > 512) {
         if (impl_->cb.on_error)
@@ -1142,6 +1278,11 @@ std::uint64_t TransferManager::send_file(const std::string &path) {
     send->full_sha = full_sha;
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
+        if (impl_->sends.count(tid)) {
+            if (impl_->cb.on_error)
+                impl_->cb.on_error(tid, "identical transfer already in progress");
+            return 0;
+        }
         impl_->sends[tid] = send;
     }
     Bytes payload;
@@ -1155,10 +1296,15 @@ std::uint64_t TransferManager::send_file(const std::string &path) {
     for (const auto &h : hashes)
         payload.insert(payload.end(), h.begin(), h.end());
     impl_->send_control(1, payload);
-    std::thread worker([this, send] { impl_->run_sender(send); });
+    Impl::SenderThreadEntry entry;
+    auto finished_flag = entry.finished;
+    entry.thread = std::thread([this, send, finished_flag] {
+        impl_->run_sender(send);
+        finished_flag->store(true);
+    });
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
-        impl_->sender_threads[tid] = std::move(worker);
+        impl_->sender_threads.push_back(std::move(entry));
     }
     return tid;
 }

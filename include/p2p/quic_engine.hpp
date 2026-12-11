@@ -50,7 +50,7 @@ class QuicEngine {
     std::array<std::uint8_t, 32> local_fingerprint() const;
     // Sets the pinned peer fingerprint (must be called before handshake).
     void set_expected_peer_fingerprint(const std::array<std::uint8_t, 32> &fingerprint);
-    void start_handshake(std::uint64_t now_ms); // client only; server waits for packets
+    void start_handshake(std::uint64_t now_ns); // client only; server waits for packets
     // Returns false after a fatal error (already reported via on_error).
     bool on_packet(const Bytes &packet, std::uint64_t now_ns);
     bool stream_write(std::uint32_t app_stream_id, const Bytes &data);

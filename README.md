@@ -46,7 +46,7 @@ Linux 包采用 Ubuntu 22.04 / glibc 2.35 构建基线，保留系统 glibc、li
 
 ## 本地源码构建
 
-Windows 需要 Visual Studio 2022 C++ 工具、CMake 3.24 或更新版本、PowerShell 7，以及 OpenSSL 3 开发头文件和库。本仓库已在 Windows x64、MSVC 19.44、OpenSSL 3.6.3 环境完成构建、CTest 和 11 项本机集成验证；生成记录位于本地 `reports/verified-run/`，由 Git 忽略。
+Windows 需要 Visual Studio 2022 C++ 工具、CMake 3.24 或更新版本、PowerShell 7，以及 OpenSSL 3.5 及以上开发头文件和库（QUIC 数据面依赖 OpenSSL 3.5+ 主线接口）。本仓库已在 Windows x64、MSVC 19.44、OpenSSL 3.6.3 环境完成构建、CTest 和 11 项本机集成验证；生成记录位于本地 `reports/verified-run/`，由 Git 忽略。
 
 在仓库根目录执行：
 
@@ -66,7 +66,7 @@ cmake --build build --config Release --parallel 6
 
 libjuice 源码随仓库提供，固定为 **v1.7.0**、提交 `5948a4162d37bc213d6051b67ee2876ccc5a99a6`，配置阶段不下载依赖。上面是本地开发包构建流程；采用动态 CRT 或动态 OpenSSL 时，匹配架构的 Microsoft Visual C++ 运行库及 OpenSSL DLL 须可被程序加载。Actions 测试包使用前节的静态 OpenSSL / Windows CRT 配置。
 
-Linux 本地构建命令如下；CI 的 x64/ARM64 实测状态查看对应 Actions run：
+Linux 本地构建需 OpenSSL 3.5+（如 Ubuntu 22.04/24.04 自带 3.0，可通过 `-DOPENSSL_ROOT_DIR=...` 指定源码编译的 3.6.3），命令如下；CI 的 x64/ARM64 实测状态查看对应 Actions run：
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
