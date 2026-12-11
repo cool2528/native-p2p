@@ -46,8 +46,12 @@ traversal, crypto, and transport policy lives in the core libraries.
   for `iphoneos` arm64 against a pinned OpenSSL built with the `ios64-xcrun`
   target, and `xcrun swiftc -typecheck -import-objc-header
   include/nativep2p/nativep2p.h platform/ios/NativeP2P.swift` passes.
-  (CI does not upload artifacts — storage is billed; builds are verified
-  in-job only.) On-device runtime validation is still pending.
+  The same job also builds the `iphonesimulator` arm64 core libraries and
+  runs `platform/ios/TestHarness/main.cpp` inside a booted simulator via
+  `simctl spawn`, asserting a full datagram echo round-trip. (CI does not
+  upload artifacts — storage is billed; builds are verified in-job only,
+  and on `v*` tags they are uploaded directly to the GitHub Release.)
+  On-device runtime validation is still pending.
 
 ## Sharing the core
 

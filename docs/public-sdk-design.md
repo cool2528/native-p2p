@@ -157,7 +157,7 @@ P0 生产化补强（已落地）：信令中继心跳帧（`relay_heartbeat_sec
 仍需真实环境验证（当前开发机不可达，非代码缺项）：
 
 1. **Android `.so` 全量构建**：✅ 已在 WSL Ubuntu 24.04 + NDK r27(Linux) + OpenSSL-Android(3.6.3) 交叉编译 `arm64-v8a` 与 `x86_64` 两 ABI 并导出全部 JNI/C ABI 符号（构建中修复了 Android libc++ 下的 `std::min` 模板推导问题）；GitHub Actions 已新增 `android` job（双 ABI，在 job 内构建并校验导出符号；不上传 artifacts，存储单独计费），同构建在 CI 复现通过；未做真机/模拟器运行验证（模拟器运行时 job 正在补齐中）；
-2. **iOS 编译**：✅ GitHub Actions `ios` job（macos-15）已用 `ios64-xcrun` OpenSSL + CMake iOS 工具链编译核心库（iphoneos arm64 并在 job 内校验）并通过 `swiftc -typecheck` 对 C ABI 头的 Swift 包装检查；真机/模拟器运行验证待补；
+2. **iOS 编译**：✅ GitHub Actions `ios` job（macos-15）已用 `ios64-xcrun` OpenSSL + CMake iOS 工具链编译核心库（iphoneos arm64 并在 job 内校验）并通过 `swiftc -typecheck` 对 C ABI 头的 Swift 包装检查；✅ 模拟器运行时验证已补齐（同 job 内构建 iossimulator-arm64 核心库、以 `simctl spawn` 运行双 Session harness 并断言回声通过）；真机验证待设备；
 3. **真实路由器 UPnP/NAT-PMP**：客户端逻辑由伪网关往返测试覆盖，真机型差异（SOAP 变体、端口占用）待现场验证；
 4. **真实移动/公司网络矩阵**：CGNAT 丢包率、公司代理 CONNECT 行为、IPv6 覆盖率需现场数据，代码路径已通；
 5. **Cloudflare 托管 TURN 实账**：签发分支未用真实账户验证（代码按官方 API 形状实现），上线前用小流量账户跑一次；
