@@ -653,6 +653,8 @@ struct TransferManager::Impl {
             std::ifstream part(recv->part_path, std::ios::binary);
             recv->verified_bytes = 0;
             for (std::uint64_t i = 0; i < offer.chunk_count; ++i) {
+                if (stopping.load())
+                    return;
                 if (!bitmap_get(recv->bitmap, i))
                     continue;
                 const std::uint64_t offset = i * offer.chunk_size;

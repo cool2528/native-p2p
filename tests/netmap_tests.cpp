@@ -33,9 +33,12 @@ p2p::Bytes canned_public_response(const std::uint8_t ip[4]) {
 int run_netmap_tests() {
     using namespace p2p;
     const auto request = build_natpmp_mapping_request(54321, 54321);
-    check(request == Bytes({0, 1, 0, 0, 0xD4, 0x31, 0xD4, 0x31}), "natpmp request bytes wrong");
+    check(request == Bytes({0, 1, 0, 0, 0xD4, 0x31, 0xD4, 0x31, 0x00, 0x00, 0x0e, 0x10}),
+          "natpmp request bytes wrong");
     const auto parsed = parse_natpmp_mapping_response(canned_mapping_response(54321, 40000), 54321);
     check(parsed && parsed->external_port == 40000, "natpmp mapping parse failed");
+    check(!parse_natpmp_mapping_response(canned_mapping_response(54321, 0), 54321),
+          "natpmp zero external port accepted");
     check(!parse_natpmp_mapping_response(canned_mapping_response(1111, 40000), 54321),
           "natpmp wrong internal port accepted");
     Bytes error_response = canned_mapping_response(54321, 40000);
@@ -94,11 +97,11 @@ int run_netmap_tests() {
                 continue;
             Bytes response;
             const auto *req = reinterpret_cast<const std::uint8_t *>(buffer);
-            if (rc == 8 && req[1] == 1) {
+            if (rc == 12 && req[1] == 1) {
                 const std::uint16_t internal =
                     static_cast<std::uint16_t>((req[4] << 8) | req[5]);
                 response = canned_mapping_response(internal, internal);
-            } else if (rc == 4 && req[1] == 0) {
+            } else if (rc == 2 && req[1] == 0) {
                 response = canned_public_response(public_ip);
             } else {
                 continue;

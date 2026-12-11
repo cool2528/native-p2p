@@ -10,6 +10,7 @@
 #include <unistd.h>
 #endif
 
+#include <openssl/crypto.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
 #include <openssl/x509v3.h>
@@ -388,23 +389,33 @@ UrlParts parse_issuer_url(const std::string &url) {
     const std::string authority =
         url.substr(authority_begin, slash == std::string::npos ? slash : slash - authority_begin);
     out.path = slash == std::string::npos ? "/" : url.substr(slash);
+    auto parse_port = [](const std::string &s) -> std::uint16_t {
+        std::size_t used = 0;
+        const unsigned long value = std::stoul(s, &used);
+        if (used != s.size() || value == 0 || value > 65535)
+            throw std::invalid_argument("Malformed TURN issuer URL port");
+        return static_cast<std::uint16_t>(value);
+    };
     if (!authority.empty() && authority.front() == '[') {
         const auto close = authority.find(']');
         if (close == std::string::npos)
             throw std::invalid_argument("Malformed TURN issuer URL authority");
         out.host = authority.substr(1, close - 1);
         if (close + 1 < authority.size() && authority[close + 1] == ':')
-            out.port = static_cast<std::uint16_t>(std::stoul(authority.substr(close + 2)));
+            out.port = parse_port(authority.substr(close + 2));
     } else {
         const auto colon = authority.rfind(':');
         if (colon != std::string::npos) {
             out.host = authority.substr(0, colon);
-            out.port = static_cast<std::uint16_t>(std::stoul(authority.substr(colon + 1)));
+            out.port = parse_port(authority.substr(colon + 1));
         } else {
             out.host = authority;
         }
     }
-    if (out.host.empty() || out.port == 0)
+    auto has_ctl = [](std::string_view s) {
+        return s.find_first_of("\r\n\0", 0, 3) != std::string_view::npos;
+    };
+    if (out.host.empty() || out.port == 0 || has_ctl(out.host) || has_ctl(out.path))
         throw std::invalid_argument("Malformed TURN issuer URL authority");
     return out;
 }
@@ -461,10 +472,15 @@ std::optional<long> json_int_field(const std::string &body, const std::string &k
 
 TurnCredentials fetch_turn_credentials(const std::string &issuer_url, std::string_view bearer_token,
                                        int timeout_ms) {
+    if (bearer_token.find_first_of("\r\n\0", 0, 3) != std::string_view::npos)
+        throw std::invalid_argument("TURN issuer bearer token contains control characters");
     const UrlParts url = parse_issuer_url(issuer_url);
     socket_runtime();
-    std::string request = "GET " + url.path + " HTTP/1.1\r\nHost: " + url.host + ":" +
-                          std::to_string(url.port) + "\r\nAccept: application/json\r\n";
+    const std::string host_header =
+        (url.host.find(':') != std::string::npos ? "[" + url.host + "]" : url.host) + ":" +
+        std::to_string(url.port);
+    std::string request = "GET " + url.path + " HTTP/1.1\r\nHost: " + host_header +
+                          "\r\nAccept: application/json\r\n";
     if (!bearer_token.empty())
         request += "Authorization: Bearer " + std::string(bearer_token) + "\r\n";
     request += "Connection: close\r\n\r\n";
@@ -479,114 +495,103 @@ TurnCredentials fetch_turn_credentials(const std::string &issuer_url, std::strin
     const std::unique_ptr<addrinfo, decltype(&freeaddrinfo)> owner(addresses, freeaddrinfo);
 #ifdef _WIN32
     using NativeSocket = SOCKET;
+    constexpr NativeSocket kBadSock = INVALID_SOCKET;
 #else
     using NativeSocket = int;
+    constexpr NativeSocket kBadSock = -1;
 #endif
-    NativeSocket fd =
+    struct ConnGuard {
+        NativeSocket fd = kBadSock;
+        SSL_CTX *ctx = nullptr;
+        SSL *ssl = nullptr;
+        ~ConnGuard() {
+            if (ssl) {
+                SSL_shutdown(ssl);
+                SSL_free(ssl);
+            }
+            if (ctx)
+                SSL_CTX_free(ctx);
+            if (fd != kBadSock) {
 #ifdef _WIN32
-        INVALID_SOCKET;
+                closesocket(fd);
 #else
-        -1;
+                ::close(fd);
 #endif
+            }
+        }
+    } conn;
     for (auto *addr = addresses; addr; addr = addr->ai_next) {
-        fd = ::socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
-        if (fd < 0
-#ifdef _WIN32
-            || fd == INVALID_SOCKET
-#endif
-        )
+        conn.fd = ::socket(addr->ai_family, addr->ai_socktype, addr->ai_protocol);
+        if (conn.fd == kBadSock)
             continue;
 #ifdef _WIN32
         const DWORD timeout_dword = static_cast<DWORD>(timeout_ms);
-#endif
+        setsockopt(conn.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout_dword),
+                   sizeof(timeout_dword));
+        setsockopt(conn.fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeout_dword),
+                   sizeof(timeout_dword));
+#else
         timeval timeout_tv{};
         timeout_tv.tv_sec = timeout_ms / 1000;
         timeout_tv.tv_usec = (timeout_ms % 1000) * 1000;
-#ifdef _WIN32
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char *>(&timeout_dword),
-                   sizeof(timeout_dword));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char *>(&timeout_dword),
-                   sizeof(timeout_dword));
-#else
-        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout_tv, sizeof(timeout_tv));
-        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout_tv, sizeof(timeout_tv));
+        setsockopt(conn.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout_tv, sizeof(timeout_tv));
+        setsockopt(conn.fd, SOL_SOCKET, SO_SNDTIMEO, &timeout_tv, sizeof(timeout_tv));
 #endif
-        if (::connect(fd, addr->ai_addr, static_cast<int>(addr->ai_addrlen)) == 0)
+        if (::connect(conn.fd, addr->ai_addr, static_cast<int>(addr->ai_addrlen)) == 0)
             break;
 #ifdef _WIN32
-        closesocket(fd);
-        fd = INVALID_SOCKET;
+        closesocket(conn.fd);
 #else
-        ::close(fd);
-        fd = -1;
+        ::close(conn.fd);
 #endif
+        conn.fd = kBadSock;
     }
-    if (fd < 0
-#ifdef _WIN32
-        || fd == INVALID_SOCKET
-#endif
-    )
+    if (conn.fd == kBadSock)
         throw std::runtime_error("TURN issuer connect failed");
 
-    SSL_CTX *ctx = nullptr;
-    SSL *ssl = nullptr;
-    auto close_all = [&] {
-        if (ssl) {
-            SSL_shutdown(ssl);
-            SSL_free(ssl);
-        }
-        if (ctx)
-            SSL_CTX_free(ctx);
-#ifdef _WIN32
-        closesocket(fd);
-#else
-        ::close(fd);
-#endif
-    };
     if (url.tls) {
-        ctx = SSL_CTX_new(TLS_client_method());
-        if (!ctx)
+        conn.ctx = SSL_CTX_new(TLS_client_method());
+        if (!conn.ctx)
             throw std::runtime_error("TURN issuer TLS context failed");
-        SSL_CTX_set_verify(ctx, SSL_VERIFY_PEER, nullptr);
-        if (SSL_CTX_set_default_verify_paths(ctx) != 1)
+        if (SSL_CTX_set_min_proto_version(conn.ctx, TLS1_2_VERSION) != 1)
+            throw std::runtime_error("TURN issuer TLS version setup failed");
+        SSL_CTX_set_verify(conn.ctx, SSL_VERIFY_PEER, nullptr);
+        if (SSL_CTX_set_default_verify_paths(conn.ctx) != 1)
             throw std::runtime_error("TURN issuer TLS trust paths failed");
 #ifdef _WIN32
-        if (SSL_CTX_load_verify_store(ctx, "org.openssl.winstore:") != 1)
+        if (SSL_CTX_load_verify_store(conn.ctx, "org.openssl.winstore:") != 1)
             throw std::runtime_error("TURN issuer TLS root store failed");
 #endif
-        ssl = SSL_new(ctx);
-        if (!ssl || SSL_set_fd(ssl, static_cast<int>(fd)) != 1)
+        conn.ssl = SSL_new(conn.ctx);
+        if (!conn.ssl || SSL_set_fd(conn.ssl, static_cast<int>(conn.fd)) != 1)
             throw std::runtime_error("TURN issuer TLS setup failed");
         in_addr v4{};
         in6_addr v6{};
         const bool numeric = inet_pton(AF_INET, url.host.c_str(), &v4) == 1 ||
                              inet_pton(AF_INET6, url.host.c_str(), &v6) == 1;
-        if (!numeric)
-            SSL_set_tlsext_host_name(ssl, url.host.c_str());
-        SSL_set_hostflags(ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
-        SSL_set1_host(ssl, url.host.c_str());
-        if (SSL_connect(ssl) != 1) {
-            close_all();
-            throw std::runtime_error("TURN issuer TLS handshake failed");
-        }
+        if (!numeric && SSL_set_tlsext_host_name(conn.ssl, url.host.c_str()) != 1)
+            throw std::runtime_error("TURN issuer TLS SNI setup failed");
+        SSL_set_hostflags(conn.ssl, X509_CHECK_FLAG_NO_PARTIAL_WILDCARDS);
+        if (SSL_set1_host(conn.ssl, url.host.c_str()) != 1)
+            throw std::runtime_error("TURN issuer TLS hostname setup failed");
+        if (SSL_connect(conn.ssl) != 1 || SSL_get_verify_result(conn.ssl) != X509_V_OK)
+            throw std::runtime_error("TURN issuer TLS handshake/verification failed");
     }
     std::size_t sent = 0;
     while (sent < request.size()) {
-        const int rc = ssl ? SSL_write(ssl, request.data() + sent,
-                                       static_cast<int>(request.size() - sent))
-                           : ::send(fd, request.data() + sent,
-                                    static_cast<int>(request.size() - sent), 0);
-        if (rc <= 0) {
-            close_all();
+        const int rc = conn.ssl ? SSL_write(conn.ssl, request.data() + sent,
+                                            static_cast<int>(request.size() - sent))
+                                : ::send(conn.fd, request.data() + sent,
+                                         static_cast<int>(request.size() - sent), 0);
+        if (rc <= 0)
             throw std::runtime_error("TURN issuer request write failed");
-        }
         sent += static_cast<std::size_t>(rc);
     }
     std::string response;
     char buffer[4096];
     for (;;) {
-        const int rc = ssl ? SSL_read(ssl, buffer, sizeof(buffer))
-                           : ::recv(fd, buffer, sizeof(buffer), 0);
+        const int rc = conn.ssl ? SSL_read(conn.ssl, buffer, sizeof(buffer))
+                                : ::recv(conn.fd, buffer, sizeof(buffer), 0);
         if (rc > 0) {
             response.append(buffer, buffer + rc);
             if (response.size() > 65536)
@@ -595,17 +600,22 @@ TurnCredentials fetch_turn_credentials(const std::string &issuer_url, std::strin
         }
         break; // EOF or timeout: Connection: close semantics
     }
-    close_all();
     const auto header_end = response.find("\r\n\r\n");
-    if (header_end == std::string::npos || response.find(" 200", 0) == std::string::npos ||
-        response.find(" 200") > header_end)
+    const auto status_end = response.find("\r\n");
+    if (header_end == std::string::npos || status_end == std::string::npos ||
+        response.compare(0, 5, "HTTP/") != 0 ||
+        response.substr(0, status_end).find(" 200") == std::string::npos) {
+        OPENSSL_cleanse(response.data(), response.size());
         throw std::runtime_error("TURN issuer returned a non-200 response");
-    const std::string body = response.substr(header_end + 4);
+    }
+    std::string body = response.substr(header_end + 4);
+    OPENSSL_cleanse(response.data(), response.size());
     TurnCredentials out;
     const auto host = json_string_field(body, "host");
     const auto username = json_string_field(body, "username");
     const auto password = json_string_field(body, "password");
     const auto port = json_int_field(body, "port");
+    OPENSSL_cleanse(body.data(), body.size());
     if (!host || !username || !password || !port || *port < 1 || *port > 65535)
         throw std::runtime_error("TURN issuer response is missing credential fields");
     out.host = *host;

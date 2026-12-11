@@ -300,9 +300,15 @@ std::optional<HttpUrl> parse_http_url(const std::string &url) {
 } // namespace
 
 Bytes build_natpmp_mapping_request(std::uint16_t internal_port, std::uint16_t suggested_external) {
+    // RFC 6886 section 3.3: 12-byte UDP mapping request (vers=0, op=1,
+    // reserved=0, internal_port, suggested_external_port, lifetime=3600s).
     Bytes out{0, 1, 0, 0};
     put16(out, internal_port);
     put16(out, suggested_external);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x0e);
+    out.push_back(0x10);
     return out;
 }
 
@@ -312,7 +318,10 @@ std::optional<PortMapping> parse_natpmp_mapping_response(const Bytes &packet,
         return std::nullopt;
     if (be16(packet, 2) != 0 || be16(packet, 8) != expected_internal_port)
         return std::nullopt;
-    return PortMapping{{}, be16(packet, 10)};
+    const std::uint16_t ext_port = be16(packet, 10);
+    if (ext_port == 0)
+        return std::nullopt;
+    return PortMapping{{}, ext_port};
 }
 
 std::optional<std::string> parse_natpmp_public_address_response(const Bytes &packet) {
@@ -356,7 +365,8 @@ std::optional<PortMapping> nat_pmp_map_udp(const std::string &gateway_ip, std::u
     auto parsed = parse_natpmp_mapping_response(*mapping, local_port);
     if (!parsed)
         return std::nullopt;
-    const Bytes request{0, 0, 0, 0};
+    // RFC 6886 section 3.2: 2-byte external address request (vers=0, op=0).
+    const Bytes request{0, 0};
     const auto external = udp_exchange(sock.fd, request, dst, dst_len, timeout_ms);
     if (!external)
         return std::nullopt;
@@ -373,15 +383,21 @@ std::optional<std::string> upnp_discover_location(int timeout_ms) {
     sock.fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
     if (sock.fd == kInvalid)
         return std::nullopt;
-    const std::string search =
+    const std::string search_v1 =
+        "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
+        "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:1\r\n\r\n";
+    const std::string search_v2 =
         "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 2\r\n"
         "ST: urn:schemas-upnp-org:device:InternetGatewayDevice:2\r\n\r\n";
     sockaddr_storage dst{};
     SockLen dst_len = 0;
     if (!resolve_ipv4("239.255.255.250", 1900, dst, dst_len))
         return std::nullopt;
-    if (::sendto(sock.fd, search.data(), static_cast<int>(search.size()), 0,
-                 reinterpret_cast<const sockaddr *>(&dst), dst_len) < 0)
+    const int s1 = ::sendto(sock.fd, search_v1.data(), static_cast<int>(search_v1.size()), 0,
+                            reinterpret_cast<const sockaddr *>(&dst), dst_len);
+    const int s2 = ::sendto(sock.fd, search_v2.data(), static_cast<int>(search_v2.size()), 0,
+                            reinterpret_cast<const sockaddr *>(&dst), dst_len);
+    if (s1 < 0 && s2 < 0)
         return std::nullopt;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     char buffer[4096];
@@ -395,10 +411,11 @@ std::optional<std::string> upnp_discover_location(int timeout_ms) {
             continue;
         const std::string response(buffer, buffer + rc);
         const auto lowered = lower_copy(response);
-        const auto at = lowered.find("\r\nlocation:");
+        const std::string needle = "\r\nlocation:";
+        const auto at = lowered.find(needle);
         if (at == std::string::npos)
             continue;
-        const auto begin = response.find_first_not_of(" \t", at + 10);
+        const auto begin = response.find_first_not_of(" \t", at + needle.size());
         const auto end = response.find("\r\n", begin);
         if (begin != std::string::npos && end != std::string::npos)
             return trim(response.substr(begin, end - begin));
@@ -406,22 +423,25 @@ std::optional<std::string> upnp_discover_location(int timeout_ms) {
     return std::nullopt;
 }
 
-std::optional<std::string> soap_call(const HttpUrl &url, const std::string &action,
-                                     const std::string &body_args, int timeout_ms) {
-    static constexpr const char *kService = "urn:schemas-upnp-org:service:WANIPConnection:2";
+std::optional<std::string> soap_call(const HttpUrl &url, const std::string &service_type,
+                                     const std::string &action, const std::string &body_args,
+                                     int timeout_ms) {
     const std::string body =
         "<?xml version=\"1.0\"?><s:Envelope xmlns:s=\"http://schemas.xmlsoap.org/soap/envelope/\" "
         "s:encodingStyle=\"http://schemas.xmlsoap.org/soap/encoding/\"><s:Body><u:" +
-        action + " xmlns:u=\"" + kService + "\">" + body_args + "</u:" + action +
+        action + " xmlns:u=\"" + service_type + "\">" + body_args + "</u:" + action +
         "></s:Body></s:Envelope>";
     const std::string request = "POST " + url.path +
                                 " HTTP/1.1\r\nHost: " + url.host + ":" + std::to_string(url.port) +
                                 "\r\nContent-Type: text/xml; charset=\"utf-8\"\r\nSOAPAction: \"" +
-                                kService + "#" + action +
+                                service_type + "#" + action +
                                 "\"\r\nContent-Length: " + std::to_string(body.size()) +
                                 "\r\nConnection: close\r\n\r\n" + body;
     auto response = http_exchange(url.host, url.port, request, timeout_ms);
-    if (!response || response->find(" 200") == std::string::npos)
+    if (!response)
+        return std::nullopt;
+    const auto line_end = response->find("\r\n");
+    if (line_end == std::string::npos || response->substr(0, line_end).find(" 200") == std::string::npos)
         return std::nullopt;
     if (const auto code = xml_tag_text(*response, "errorCode"))
         if (*code != "0")
@@ -445,7 +465,17 @@ std::optional<PortMapping> upnp_map_udp(std::uint16_t local_port, const std::str
     const auto xml = http_exchange(description_url->host, description_url->port, get_request, timeout_ms);
     if (!xml)
         return std::nullopt;
-    const auto service_at = xml->find("WANIPConnection");
+    std::string service_type;
+    std::size_t service_at = std::string::npos;
+    for (const char *candidate : {"urn:schemas-upnp-org:service:WANIPConnection:2",
+                                  "urn:schemas-upnp-org:service:WANIPConnection:1",
+                                  "urn:schemas-upnp-org:service:WANPPPConnection:1"}) {
+        service_at = xml->find(candidate);
+        if (service_at != std::string::npos) {
+            service_type = candidate;
+            break;
+        }
+    }
     if (service_at == std::string::npos)
         return std::nullopt;
     const auto control_at = xml->find("<controlURL>", service_at);
@@ -462,8 +492,10 @@ std::optional<PortMapping> upnp_map_udp(std::uint16_t local_port, const std::str
         if (!parsed)
             return std::nullopt;
         control = *parsed;
+    } else if (!control_text.empty() && control_text.front() != '/') {
+        control.path = "/" + control_text;
     } else {
-        control.path = control_text;
+        control.path = control_text.empty() ? "/" : control_text;
     }
     const std::string args = "<NewRemoteHost></NewRemoteHost><NewExternalPort>" +
                              std::to_string(local_port) +
@@ -472,13 +504,15 @@ std::optional<PortMapping> upnp_map_udp(std::uint16_t local_port, const std::str
                              "</NewInternalPort><NewInternalClient>" + local_ip +
                              "</NewInternalClient><NewEnabled>1</NewEnabled>"
                              "<NewPortMappingDescription>NativeP2P</NewPortMappingDescription>"
-                             "<NewLeaseDuration>0</NewLeaseDuration>";
-    if (!soap_call(control, "AddPortMapping", args, timeout_ms))
+                             "<NewLeaseDuration>3600</NewLeaseDuration>";
+    if (!soap_call(control, service_type, "AddPortMapping", args, timeout_ms))
         return std::nullopt;
-    const auto external = soap_call(control, "GetExternalIPAddress", "", timeout_ms);
+    const auto external = soap_call(control, service_type, "GetExternalIPAddress", "", timeout_ms);
     if (!external)
         return std::nullopt;
-    const auto ip = xml_tag_text(*external, "NewExternalIP");
+    auto ip = xml_tag_text(*external, "NewExternalIPAddress");
+    if (!ip)
+        ip = xml_tag_text(*external, "NewExternalIP");
     if (!ip || is_private_or_cgnat_ipv4(*ip))
         return std::nullopt;
     return PortMapping{*ip, local_port};
