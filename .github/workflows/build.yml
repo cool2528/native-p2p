@@ -219,13 +219,15 @@ jobs:
         run: |
           SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
           JUICE_LIBDIR=$(find build-ios-sim -name 'libjuice.a' -exec dirname {} + | head -1)
-          echo "libjuice dir: $JUICE_LIBDIR"
+          NGTCP2_LIBDIR=$(find build-ios-sim -name 'libngtcp2.a' -exec dirname {} + | head -1)
+          NGTCP2_CRYPTO_LIBDIR=$(find build-ios-sim -name 'libngtcp2_crypto_ossl.a' -exec dirname {} + | head -1)
+          echo "libjuice dir: $JUICE_LIBDIR ngtcp2: $NGTCP2_LIBDIR $NGTCP2_CRYPTO_LIBDIR"
           xcrun clang++ -target arm64-apple-ios18.0-simulator -isysroot "$SIM_SDK" -std=c++17 -O1 \
             -Iinclude -Ithird_party/libjuice/include \
             platform/ios/TestHarness/main.cpp \
-            -Lbuild-ios-sim -L"$JUICE_LIBDIR" -L"$RUNNER_TEMP/openssl-ios-sim/lib" \
-            -Wl,-all_load -lp2p_capi -lp2p_session -lp2p_signaling -lp2p_crypto \
-            -lp2p_sdk -lp2p_netmap -lp2p_strategy -ljuice -lssl -lcrypto \
+            -Lbuild-ios-sim -L"$JUICE_LIBDIR" -L"$NGTCP2_LIBDIR" -L"$NGTCP2_CRYPTO_LIBDIR" -L"$RUNNER_TEMP/openssl-ios-sim/lib" \
+            -Wl,-all_load -lp2p_capi -lp2p_transfer -lp2p_session -lp2p_quic -lngtcp2_crypto_ossl -lngtcp2 \
+            -lp2p_signaling -lp2p_crypto -lp2p_sdk -lp2p_netmap -lp2p_strategy -ljuice -lssl -lcrypto \
             -o build-ios-sim/ios-harness > ci-logs/harness-link.log 2>&1 || { tail -30 ci-logs/harness-link.log; echo "::error::IOS HARNESS LINK: $(tail -3 ci-logs/harness-link.log | tr '\n\r' '  ')"; exit 1; }
           codesign -s - -f build-ios-sim/ios-harness
           file build-ios-sim/ios-harness
