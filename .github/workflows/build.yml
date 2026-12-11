@@ -19,6 +19,8 @@ jobs:
   build:
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: write # only used by the tag-only Release publish step
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -58,12 +60,28 @@ jobs:
         run: python scripts/ci_package.py --platform '${{ matrix.platform }}'
       - name: Smoke test the extracted artifact
         run: python scripts/ci_package.py --platform '${{ matrix.platform }}' --smoke-only
+      - name: Publish package to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "NativeP2P $GITHUB_REF_NAME" --generate-notes || true
+            sleep 10
+          done
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            dist/actions/native-p2p-${{ matrix.platform }}.* --clobber
       # NOTE: no artifact uploads (storage is billed); packaging is verified
       # by the smoke-test step above, logs stay in the job output.
 
   android:
     name: android-${{ matrix.abi }}
     runs-on: ubuntu-22.04
+    permissions:
+      contents: write
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -117,11 +135,28 @@ jobs:
           count=$("$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-nm" -D build-android/libnativep2p.so | grep -c "Java_com_nativep2p_NativeP2P_native")
           echo "JNI exports: $count"
           test "$count" -ge 9
+      - name: Publish .so to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "NativeP2P $GITHUB_REF_NAME" --generate-notes || true
+            sleep 10
+          done
+          mkdir -p release-upload
+          cp build-android/libnativep2p.so "release-upload/libnativep2p-${{ matrix.abi }}.so"
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            "release-upload/libnativep2p-${{ matrix.abi }}.so" --clobber
       # No artifact upload (billed storage); the .so is verified in-job above.
 
   ios:
     name: ios-arm64
     runs-on: macos-15
+    permissions:
+      contents: write
     timeout-minutes: 45
     defaults:
       run:
@@ -160,6 +195,21 @@ jobs:
           xcrun swiftc -typecheck -import-objc-header include/nativep2p/nativep2p.h \
             platform/ios/NativeP2P.swift > ci-logs/swift-typecheck.log 2>&1 || { cat ci-logs/swift-typecheck.log; echo "::error::SWIFT TYPECHECK: $(head -3 ci-logs/swift-typecheck.log | tr '\n\r' '  ')"; exit 1; }
           echo "swift typecheck OK"
+      - name: Publish core archive to GitHub Release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then break; fi
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft \
+              --title "NativeP2P $GITHUB_REF_NAME" --generate-notes || true
+            sleep 10
+          done
+          mkdir -p release-upload
+          cp "$(find build-ios -name 'libp2p_capi.a' | head -1)" release-upload/libp2p_capi-ios-arm64.a
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            release-upload/libp2p_capi-ios-arm64.a --clobber
       # No artifact upload (billed storage); the archive is verified in-job above.
 
   sanitizers:
@@ -194,4 +244,83 @@ jobs:
           ASAN_OPTIONS=detect_leaks=0 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
             ./build-san/bin/p2p_tests 2>&1 | tee sanitizer-tests.log | grep -E '"suite":"(all|session_engine|identity_v2|netmap)"'
           test "${PIPESTATUS[0]}" -eq 0
+
+  android-runtime:
+    name: android-runtime-emulator
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Install Android NDK r27
+        run: |
+          curl -sL -o "$RUNNER_TEMP/ndk.zip" https://dl.google.com/android/repository/android-ndk-r27-linux.zip
+          unzip -q "$RUNNER_TEMP/ndk.zip" -d "$RUNNER_TEMP"
+          echo "ANDROID_NDK=$RUNNER_TEMP/android-ndk-r27" >> "$GITHUB_ENV"
+          echo "$RUNNER_TEMP/android-ndk-r27/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+      - name: Build OpenSSL and libnativep2p.so (x86_64)
+        run: |
+          export ANDROID_NDK_ROOT="$ANDROID_NDK"
+          export PATH="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-src"
+          cd "$RUNNER_TEMP/openssl-src"
+          perl Configure android-x86_64 no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-android-x64" --openssldir="$RUNNER_TEMP/openssl-android-x64/ssl" \
+            > configure.log 2>&1 || { tail -20 configure.log; echo "::error::ANDROID OPENSSL CONFIGURE: $(tail -3 configure.log | tr '\n\r' '  ')"; exit 1; }
+          make -j"$(nproc)" build_sw > build.log 2>&1 || { grep -E "Error|error:" build.log | head -20; exit 1; }
+          make install_sw > install.log 2>&1
+          cd "$GITHUB_WORKSPACE"
+          cmake -S . -B build-android-runtime \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=x86_64 -DANDROID_PLATFORM=android-26 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl-android-x64" \
+            -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-android-x64/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-android-x64/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-android-x64/lib/libssl.a" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > android-configure.log 2>&1 || { tail -20 android-configure.log; exit 1; }
+          cmake --build build-android-runtime --target nativep2p -j > android-build.log 2>&1 || { grep -E "error:" android-build.log | head -20; exit 1; }
+          ls -lh build-android-runtime/libnativep2p.so
+      - name: Build desktop signaling and demo binaries
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y libssl-dev
+          cmake -S . -B build-host -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_USE_STATIC_LIBS=FALSE > host-configure.log 2>&1 || { tail -20 host-configure.log; exit 1; }
+          cmake --build build-host --target p2p_signal p2p_sdk_demo -j > host-build.log 2>&1 || { grep -E "error:" host-build.log | head -20; exit 1; }
+          ls -lh build-host/bin/p2p_signal build-host/bin/p2p_sdk_demo
+      - name: Run emulator end-to-end test
+        env:
+          SIGNAL_BIN: ${{ github.workspace }}/build-host/bin/p2p_signal
+          DEMO_BIN: ${{ github.workspace }}/build-host/bin/p2p_sdk_demo
+          SO_X86_64: ${{ github.workspace }}/build-android-runtime/libnativep2p.so
+          SIGNAL_PORT: "39041"
+        run: |
+          : "${ANDROID_HOME:=$ANDROID_SDK_ROOT}"
+          export ANDROID_HOME
+          if [ -z "${ANDROID_HOME:-}" ]; then echo "::error::ANDROID_HOME unset on runner"; exit 1; fi
+          bash scripts/android/run_emulator_test.sh
+
+  publish-release:
+    name: publish-release
+    needs: [build, android, ios]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Undraft the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json tagName,name,isDraft,assets \
+            --jq '"release \(.tagName) draft=\(.isDraft) assets=\(.assets | length)"'
 
