@@ -70,7 +70,12 @@ export P2P_ROOM_KEY=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d
 "$SIGNAL_BIN" --plain --bind 127.0.0.1 --port "$SIGNAL_PORT" --seconds 900 \
   >"$WORK/broker.log" 2>&1 &
 BROKERPID=$!
-sleep 1
+for _ in $(seq 1 50); do
+  if python3 -c "import socket,sys; s=socket.socket(); sys.exit(0 if s.connect_ex(('127.0.0.1', $SIGNAL_PORT)) == 0 else 1)"; then
+    break
+  fi
+  sleep 0.2
+done
 "$DEMO_BIN" --role offer --room android-e2e --preset free-direct-norelay \
   --stun 127.0.0.1:9 --bind "$HOST_IP" \
   --signal "127.0.0.1:$SIGNAL_PORT" --plain \

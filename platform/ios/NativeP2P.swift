@@ -139,7 +139,7 @@ public final class NativeP2P {
                                                     cConfig.signal_server_name = serverName
                                                     cConfig.https_proxy = proxy
                                                     return np2p_engine_create(&cConfig)
-                                                } } }
+                                                } } } }
                                             }
                                         }
                                     }
