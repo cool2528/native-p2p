@@ -195,6 +195,63 @@ jobs:
           xcrun swiftc -typecheck -import-objc-header include/nativep2p/nativep2p.h \
             platform/ios/NativeP2P.swift > ci-logs/swift-typecheck.log 2>&1 || { cat ci-logs/swift-typecheck.log; echo "::error::SWIFT TYPECHECK: $(head -3 ci-logs/swift-typecheck.log | tr '\n\r' '  ')"; exit 1; }
           echo "swift typecheck OK"
+      - name: Build OpenSSL and core for iOS simulator
+        run: |
+          git clone --depth 1 --branch openssl-3.6.3 https://github.com/openssl/openssl.git "$RUNNER_TEMP/openssl-src-sim"
+          cd "$RUNNER_TEMP/openssl-src-sim"
+          perl Configure iossimulator-arm64-xcrun no-shared no-tests \
+            --prefix="$RUNNER_TEMP/openssl-ios-sim" --openssldir="$RUNNER_TEMP/openssl-ios-sim/ssl" \
+            > configure.log 2>&1 || { tail -20 configure.log; echo "::error::IOS SIM OPENSSL CONFIGURE: $(tail -3 configure.log | tr '\n\r' '  ')"; exit 1; }
+          make -j"$(sysctl -n hw.ncpu)" build_sw > build.log 2>&1 || { grep -E "Error|error:" build.log | head -20; exit 1; }
+          make install_sw > install.log 2>&1
+          cd "$GITHUB_WORKSPACE"
+          cmake -S . -B build-ios-sim \
+            -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator \
+            -DCMAKE_OSX_ARCHITECTURES=arm64 -DCMAKE_BUILD_TYPE=Release \
+            -DOPENSSL_ROOT_DIR="$RUNNER_TEMP/openssl-ios-sim" \
+            -DOPENSSL_INCLUDE_DIR="$RUNNER_TEMP/openssl-ios-sim/include" \
+            -DOPENSSL_CRYPTO_LIBRARY="$RUNNER_TEMP/openssl-ios-sim/lib/libcrypto.a" \
+            -DOPENSSL_SSL_LIBRARY="$RUNNER_TEMP/openssl-ios-sim/lib/libssl.a" \
+            -DOPENSSL_USE_STATIC_LIBS=TRUE > ci-logs/sim-configure.log 2>&1 || { tail -30 ci-logs/sim-configure.log; echo "::error::IOS SIM CMAKE CONFIGURE: $(grep -A4 'CMake Error' ci-logs/sim-configure.log | head -8 | tr '\n\r' '  ')"; exit 1; }
+          cmake --build build-ios-sim --target p2p_capi -j > ci-logs/sim-build.log 2>&1 || { grep -E "error:" ci-logs/sim-build.log | head -20; echo "::error::IOS SIM BUILD: $(grep -E 'error:' ci-logs/sim-build.log | head -3 | tr '\n\r' '  ')"; exit 1; }
+          ls build-ios-sim/*.a | head
+      - name: Build simulator harness executable
+        run: |
+          SIM_SDK=$(xcrun --sdk iphonesimulator --show-sdk-path)
+          xcrun clang++ -target arm64-apple-ios18.0-simulator -isysroot "$SIM_SDK" -std=c++17 -O1 \
+            -Iinclude -Ithird_party/libjuice/include \
+            platform/ios/TestHarness/main.cpp \
+            -Lbuild-ios-sim -L"$RUNNER_TEMP/openssl-ios-sim/lib" \
+            -Wl,-all_load -lp2p_capi -lp2p_session -lp2p_signaling -lp2p_crypto \
+            -lp2p_sdk -lp2p_netmap -lp2p_strategy -ljuice -lssl -lcrypto \
+            -o build-ios-sim/ios-harness > ci-logs/harness-link.log 2>&1 || { tail -30 ci-logs/harness-link.log; echo "::error::IOS HARNESS LINK: $(tail -3 ci-logs/harness-link.log | tr '\n\r' '  ')"; exit 1; }
+          codesign -s - -f build-ios-sim/ios-harness
+          file build-ios-sim/ios-harness
+      - name: Run harness in iOS simulator
+        run: |
+          UDID=$(xcrun simctl list devices available -j | python3 -c "import json,sys; d=json.load(sys.stdin); devs=[x for v in d['devices'].values() for x in v if x.get('isAvailable') and x['name'].startswith('iPhone')]; print(devs[0]['udid'] if devs else '')")
+          if [ -z "$UDID" ]; then UDID=$(xcrun simctl create "CI iPhone" "iPhone 16"); fi
+          echo "UDID=$UDID" >> "$GITHUB_ENV"
+          echo "simulator: $UDID ($(xcrun simctl list devices | grep -F "$UDID" | head -1))"
+          xcrun simctl boot "$UDID" || true
+          xcrun simctl bootstatus "$UDID" -b > ci-logs/sim-boot.log 2>&1 || { tail -20 ci-logs/sim-boot.log; echo "::error::IOS SIM BOOT FAILED"; exit 1; }
+          xcrun simctl spawn "$UDID" "$GITHUB_WORKSPACE/build-ios-sim/ios-harness" > ci-logs/ios-harness.log 2>&1 &
+          SPAWN=$!
+          for i in $(seq 1 60); do kill -0 "$SPAWN" 2>/dev/null || break; sleep 2; done
+          if kill -0 "$SPAWN" 2>/dev/null; then
+            echo "::error::IOS SIM HARNESS TIMED OUT"; kill "$SPAWN" || true; cat ci-logs/ios-harness.log; exit 1
+          fi
+          wait "$SPAWN"; code=$?
+          cat ci-logs/ios-harness.log
+          test "$code" -eq 0
+          grep -q IOS_RUNTIME_PASS ci-logs/ios-harness.log
+      - name: Shut down simulator
+        if: always()
+        run: |
+          if [ -n "${UDID:-}" ]; then
+            xcrun simctl shutdown "$UDID" >/dev/null 2>&1 || true
+            xcrun simctl delete "$UDID" >/dev/null 2>&1 || true
+          fi
       - name: Publish core archive to GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         env:
