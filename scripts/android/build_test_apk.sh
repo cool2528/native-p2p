@@ -15,7 +15,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 mkdir -p "$WORK/classes" "$WORK/staging"
-javac --release 17 -cp "$ANDROID_JAR" -d "$WORK/classes" \
+javac --release 11 -cp "$ANDROID_JAR" -d "$WORK/classes" \
   "$ROOT/platform/android/src/main/java/com/nativep2p/NativeP2P.java" \
   "$ROOT/platform/android/testapp/java/com/nativep2p/test/MainActivity.java"
 "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output "$WORK/staging" $(find "$WORK/classes" -name '*.class')
