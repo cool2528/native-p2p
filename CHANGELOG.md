@@ -1,5 +1,14 @@
 # 更新记录
 
+## 0.3.2 — 2026-12-12
+
+第二轮深度审计修复补丁版（`v0.3.1` 已发布且不可变，本版纳入其后 `main` 的两个修复提交）：
+
+- **NAT-PMP / UPnP**：补齐 RFC 6886 标准 12 字节 NAT-PMP 映射请求（含 3600s 租期）与 2 字节外网地址查询，拒绝零外部端口响应；修复 UPnP SSDP `LOCATION:` 偏移量少算 1 字节及 `<NewExternalIPAddress>` XML 标签名错误，兼容 IGDv1/IGDv2 与 `WANIPConnection:1/:2`/`WANPPPConnection:1`，规范化相对 `controlURL` 并使用非零租期。
+- **TURN 凭据客户端**：`fetch_turn_credentials` 改用 RAII 清理 socket/SSL，强制 TLS 1.2+ 与 `X509_V_OK` 校验，防护 HTTP CRLF 注入与端口截断，修正 IPv6 `Host:` 方括号与严格 HTTP 状态行校验，返回前清理凭据响应缓冲。
+- **Session / QUIC / Transfer**：修复 `WssRelay` 收包误调 `reader.done()` 必抛异常的问题；前置 `Inbox`/`probe_contexts` 声明消除异常展开 UAF；QUIC 协商未定前暂存早期流且 `QuicV1` 模式不再静默降级；移除 `SSL_CTX_set_ex_data` 错用 `SSL` 索引、远端单向流关闭全量补给 credit、仅接受 `NGTCP2_PKT_INITIAL` 建连、批量收包后统一 `pump()`；校验 `NACK` 索引防越界读与块长度匹配、`CANCEL` 及时清理接收表、断点续传校验循环响应 `stopping`。
+- **Android / iOS 绑定**：修复 `diagnosticsJson` 长度变化导致的 Swift 切片越界与 JNI 空串问题；Android JNI 改用 `thread_local` 持久附着 JVM，消除逐包 Attach/Detach 开销。
+
 ## 0.3.1 — 2026-12-11
 
 硬化修复补丁版（`v0.3.0` 已发布且不可变，本版纳入其后 `main` 的两个提交）：
