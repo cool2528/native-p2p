@@ -403,6 +403,21 @@ int run_transfer_tests() {
                                          recv_state.done_path + "]");
             }
         }
+        const auto source = (src_dir / "capi.bin").string();
+        check(!np2p_transfer_prepare(offer_xfer, source.c_str(), [](void *) { return 1; }, nullptr),
+              "cancelled manifest returned a file");
+        auto *prepared = np2p_transfer_prepare(offer_xfer, source.c_str(), nullptr, nullptr);
+        check(prepared != nullptr, "C ABI prepare failed");
+        check(np2p_transfer_send_prepared(offer_xfer, prepared, "prepared.bin") != 0,
+              "C ABI send prepared failed");
+        check(wait_until([&] { return recv_state.completed == 2 && send_state.completed == 2; }, 30),
+              "prepared transfer timed out");
+        check(read_all(dst_dir / "prepared.bin") == read_all(source), "prepared payload mismatch");
+        const auto modified = std::filesystem::last_write_time(source);
+        std::filesystem::last_write_time(source, modified - std::chrono::seconds(30));
+        check(np2p_transfer_send_prepared(offer_xfer, prepared, "stale.bin") == 0,
+              "changed file reused a stale manifest");
+        np2p_prepared_file_destroy(prepared);
         np2p_transfer_destroy(offer_xfer);
         np2p_transfer_destroy(answer_xfer);
         np2p_engine_destroy(offer);

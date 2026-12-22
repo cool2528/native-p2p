@@ -177,6 +177,21 @@ constexpr std::uint32_t kMaxChunkSize = 16u * 1024 * 1024;
 
 } // namespace
 
+struct PreparedFile {
+    std::filesystem::path path;
+    std::filesystem::file_time_type modified;
+    std::uint64_t total = 0;
+    std::uint32_t chunk_size = 0;
+    std::vector<Hash> hashes;
+    Hash root{}, full_sha{};
+
+    bool unchanged() const {
+        std::error_code ec;
+        return std::filesystem::file_size(path, ec) == total && !ec &&
+               std::filesystem::last_write_time(path, ec) == modified && !ec;
+    }
+};
+
 struct TransferManager::Impl {
     Session &session;
     TransferConfig config;
@@ -198,12 +213,7 @@ struct TransferManager::Impl {
 
     struct SendTransfer {
         std::uint64_t tid = 0;
-        std::string path;
-        std::uint64_t total = 0;
-        std::uint32_t chunk_size = 0;
-        std::vector<Hash> chunk_hashes;
-        Hash root{};
-        Hash full_sha{};
+        std::shared_ptr<const PreparedFile> file;
         std::vector<std::uint8_t> have_bitmap;
         bool resume_received = false;
         bool done = false;
@@ -948,16 +958,25 @@ struct TransferManager::Impl {
                 return;
             }
         }
-        std::ifstream file(std::filesystem::u8path(send->path), std::ios::binary);
-        if (!file) {
-            report_send_error(send, "cannot open source file");
+        const auto &source = *send->file;
+        auto source_failed = [&] {
+            if (!send->cancelled && !stopping) {
+                Bytes payload;
+                put_u64(payload, send->tid);
+                send_control(7, payload);
+                report_send_error(send, "source file changed or unreadable");
+            }
             erase_sender(send);
-            return;
-        }
-        auto send_chunk = [&](std::uint64_t index) -> bool {
-            const std::uint64_t offset = index * send->chunk_size;
+        };
+        std::ifstream file(source.path, std::ios::binary);
+        if (!file)
+            return source_failed();
+        auto send_chunk = [&](std::uint64_t index, bool retry) -> bool {
+            if (send->cancelled || stopping || !source.unchanged())
+                return false;
+            const std::uint64_t offset = index * source.chunk_size;
             const std::size_t len = static_cast<std::size_t>(
-                std::min<std::uint64_t>(send->chunk_size, send->total - offset));
+                std::min<std::uint64_t>(source.chunk_size, source.total - offset));
             Bytes framed;
             framed.resize(kChunkHeaderSize);
             std::memcpy(framed.data(), kChunkMagic, 4);
@@ -968,14 +987,15 @@ struct TransferManager::Impl {
                 *p++ = static_cast<std::uint8_t>(index >> shift);
             put_u32_at(p, static_cast<std::uint32_t>(len));
             p += 4;
-            const Hash &hash = send->chunk_hashes[static_cast<std::size_t>(index)];
+            const Hash &hash = source.hashes[static_cast<std::size_t>(index)];
             std::memcpy(p, hash.data(), hash.size());
             file.seekg(static_cast<std::streamoff>(offset));
             const std::size_t header_size = framed.size();
             framed.resize(header_size + len);
             file.read(reinterpret_cast<char *>(framed.data() + header_size),
                       static_cast<std::streamsize>(len));
-            if (static_cast<std::size_t>(file.gcount()) != len)
+            if (static_cast<std::size_t>(file.gcount()) != len ||
+                (retry && sha256_of(framed.data() + header_size, len) != hash))
                 return false;
             const std::uint32_t app_stream = next_app_stream_++;
             // Slice writes to <=256 KiB so chunks larger than the session's
@@ -994,7 +1014,7 @@ struct TransferManager::Impl {
             (void)session.stream_close(app_stream);
             return true;
         };
-        for (std::uint64_t index = 0; index < send->chunk_hashes.size(); ++index) {
+        for (std::uint64_t index = 0; index < source.hashes.size(); ++index) {
             bool have = false;
             {
                 std::lock_guard<std::mutex> lock(send->mutex);
@@ -1004,10 +1024,8 @@ struct TransferManager::Impl {
             }
             if (have)
                 continue;
-            if (!send_chunk(index)) {
-                report_send_error(send, "failed to read/send chunk");
-                return erase_sender(send);
-            }
+            if (!send_chunk(index, false))
+                return source_failed();
         }
         // Wait for DONE, resending any NACKed chunks.
         for (;;) {
@@ -1022,10 +1040,8 @@ struct TransferManager::Impl {
                     break;
             }
             for (const std::uint64_t index : nacks) {
-                if (!send_chunk(index)) {
-                    report_send_error(send, "failed to resend chunk");
-                    return erase_sender(send);
-                }
+                if (!send_chunk(index, true))
+                    return source_failed();
             }
         }
         erase_sender(send);
@@ -1130,7 +1146,7 @@ struct TransferManager::Impl {
                     speed = sample_speed(send->last_progress_time, send->last_progress_bytes,
                                          send->speed_bps, init, verified);
                 }
-                cb.on_progress(tid, verified, send->total, speed);
+                cb.on_progress(tid, verified, send->file->total, speed);
             }
             break;
         }
@@ -1153,7 +1169,7 @@ struct TransferManager::Impl {
                 }
                 if (ok) {
                     if (cb.on_complete)
-                        cb.on_complete(tid, send->path, to_hex(send->full_sha));
+                        cb.on_complete(tid, send->file->path.u8string(), to_hex(send->file->full_sha));
                 } else {
                     report_send_error(send, "receiver reported transfer failure");
                 }
@@ -1172,7 +1188,7 @@ struct TransferManager::Impl {
             }
             if (send) {
                 std::lock_guard<std::mutex> lock(send->mutex);
-                if (index < send->chunk_hashes.size()) {
+                if (index < send->file->hashes.size()) {
                     send->nacks.insert(index);
                     send->cv.notify_all();
                 }
@@ -1229,44 +1245,72 @@ std::uint64_t TransferManager::send_file(const std::string &path) {
 
 std::uint64_t TransferManager::send_file_as(const std::string &path, const std::string &name,
                                             const std::function<bool()> &cancelled) {
-    const std::uint32_t chunk_size = impl_->config.chunk_size;
-    if (chunk_size == 0 || chunk_size > kMaxChunkSize) {
+    auto file = prepare_file(path, cancelled);
+    return file ? send_prepared(std::move(file), name) : 0;
+}
+
+std::shared_ptr<const PreparedFile> TransferManager::prepare_file(
+    const std::string &path, const std::function<bool()> &cancelled) {
+    const auto chunk_size = impl_->config.chunk_size;
+    if (!chunk_size || chunk_size > kMaxChunkSize) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(0, "invalid chunk size");
-        return 0;
+        return {};
     }
-    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
-    if (!file) {
+    auto source = std::make_shared<PreparedFile>();
+    source->path = std::filesystem::u8path(path);
+    source->chunk_size = chunk_size;
+    std::error_code ec;
+    source->modified = std::filesystem::last_write_time(source->path, ec);
+    std::ifstream file(source->path, std::ios::binary);
+    if (ec || !file) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(0, "cannot open source file: " + path);
-        return 0;
+        return {};
     }
-    file.seekg(0, std::ios::end);
-    const std::streampos end_pos = file.tellg();
-    if (end_pos < 0) {
+    source->total = std::filesystem::file_size(source->path, ec);
+    if (ec) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(0, "cannot determine source file size: " + path);
+        return {};
+    }
+    Sha256 full;
+    std::vector<std::uint8_t> buffer(chunk_size);
+    std::uint64_t hashed = 0;
+    while (hashed < source->total) {
+        if (cancelled && cancelled())
+            return {};
+        const auto length = static_cast<std::size_t>(
+            std::min<std::uint64_t>(chunk_size, source->total - hashed));
+        if (!file.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(length))) {
+            if (impl_->cb.on_error)
+                impl_->cb.on_error(0, "cannot read source file");
+            return {};
+        }
+        full.update(buffer.data(), length);
+        source->hashes.push_back(sha256_of(buffer.data(), length));
+        hashed += length;
+    }
+    if (!source->unchanged()) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(0, "source file changed during hashing");
+        return {};
+    }
+    source->full_sha = full.finish();
+    source->root = merkle_root(source->hashes);
+    return source;
+}
+
+std::uint64_t TransferManager::send_prepared(std::shared_ptr<const PreparedFile> file,
+                                             const std::string &name) {
+    if (!file || file->chunk_size != impl_->config.chunk_size || !file->unchanged()) {
+        if (impl_->cb.on_error)
+            impl_->cb.on_error(0, "source file changed or incompatible prepared file");
         return 0;
     }
-    const std::uint64_t total = static_cast<std::uint64_t>(end_pos);
-    file.seekg(0);
-    Sha256 full;
-    std::vector<Hash> hashes;
-    std::vector<std::uint8_t> buffer(chunk_size);
-    while (file) {
-        if (cancelled && cancelled())
-            return 0;
-        file.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(chunk_size));
-        const std::streamsize got = file.gcount();
-        if (got <= 0)
-            break;
-        full.update(buffer.data(), static_cast<std::size_t>(got));
-        hashes.push_back(sha256_of(buffer.data(), static_cast<std::size_t>(got)));
-        if (static_cast<std::size_t>(got) < chunk_size)
-            break;
-    }
-    const Hash full_sha = full.finish();
-    const auto tid = impl_->transfer_id(full_sha, name);
+    const auto total = file->total;
+    const auto &hashes = file->hashes;
+    const auto tid = impl_->transfer_id(file->full_sha, name);
     impl_->reap_finished_senders();
     if (name.size() > 512) {
         if (impl_->cb.on_error)
@@ -1290,12 +1334,7 @@ std::uint64_t TransferManager::send_file_as(const std::string &path, const std::
     }
     auto send = std::make_shared<Impl::SendTransfer>();
     send->tid = tid;
-    send->path = path;
-    send->total = total;
-    send->chunk_size = chunk_size;
-    send->chunk_hashes = hashes;
-    send->root = merkle_root(hashes);
-    send->full_sha = full_sha;
+    send->file = std::move(file);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->sends.count(tid)) {
@@ -1308,9 +1347,9 @@ std::uint64_t TransferManager::send_file_as(const std::string &path, const std::
     Bytes payload;
     put_u64(payload, tid);
     put_u64(payload, total);
-    put_u32(payload, chunk_size);
+    put_u32(payload, send->file->chunk_size);
     put_u64(payload, hashes.size());
-    payload.insert(payload.end(), send->root.begin(), send->root.end());
+    payload.insert(payload.end(), send->file->root.begin(), send->file->root.end());
     put_u16(payload, static_cast<std::uint16_t>(name.size()));
     payload.insert(payload.end(), name.begin(), name.end());
     for (const auto &h : hashes)

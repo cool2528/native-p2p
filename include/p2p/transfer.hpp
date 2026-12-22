@@ -8,6 +8,8 @@
 
 namespace p2p {
 
+struct PreparedFile;
+
 struct TransferMeta {
     std::uint64_t transfer_id = 0;
     std::string name;
@@ -79,6 +81,10 @@ class TransferManager {
     // is called only while hashing, before this function returns.
     std::uint64_t send_file_as(const std::string &path, const std::string &name,
                                const std::function<bool()> &cancelled = {});
+    // Immutable manifest. Each recipient still owns its stream, bitmap and callbacks.
+    std::shared_ptr<const PreparedFile> prepare_file(const std::string &path,
+                                                     const std::function<bool()> &cancelled = {});
+    std::uint64_t send_prepared(std::shared_ptr<const PreparedFile> file, const std::string &name);
     void cancel(std::uint64_t transfer_id);
 
   private:

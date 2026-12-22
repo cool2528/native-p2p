@@ -106,6 +106,7 @@ Lumen 在 Tauri 主进程的 Rust 传输模块中调用两个 C ABI。系统选�
 1. [外部信令 C ABI](../include/nativep2p/external.h) 使用 `np2p_external_create` 创建独立身份。交换 `np2p_identity_public_key` 的结果后，以对端公钥调用 `np2p_external_start`。宿主按序转交 `send_signal` 回调中的单个帧，对面通过 `np2p_external_submit` 提交。单帧最多 8192 字节，队列最多 256 帧。
 2. 外部引擎使用现有身份认证和强制 `QuicV1`。每次新配对都要通过独立渠道核对六位安全码，两端确认后才允许文件传输。停止引擎前应唤醒等待确认的回调。QUIC 握手成功后才发出 `connected`。拒绝、身份不匹配或认证期间断开都会终止本次发送。
 3. [文件 C ABI](../include/nativep2p/transfer.h) 的 `np2p_transfer_send_file_as` 接受 UTF-8 本地路径、单个网络文件名和可选的哈希阶段取消回调。Lumen 传入 12 位文件 ID，原始名称留在房间卡片中。双方启用 `named_transfer_ids` 后，传输标识同时绑定内容和网络文件名，双向发送同一内容时不会混用确认。默认配置保留原内容标识。
+4. 多人发送可调用一次 `np2p_transfer_prepare`，再对相同分块大小的不同引擎调用 `np2p_transfer_send_prepared`。清单只读，底层发送线程持有共享引用。全部提交后即可调用 `np2p_prepared_file_destroy`。SDK 在准备后、复用前和发送分块时检查源文件状态，接收方仍会按各自的位图和摘要独立验证。
 4. Node 和 Worker 仅转发已识别的 `nativeFiles: 1`。较小的成员 ID 发起协商。WebRTC 使用原有 `start/offer/answer/ice/reset`。原生升级使用 `native-file`、`v: 1` 和独立的 `session`，操作为 `request/open/signal/reject/close`。它与手动配对码分离。无版本声明的成员继续走 WebRTC。
 5. 发送时记录收件人快照。所有连接就绪后只发布一张卡片。每位成员独立确认，重试只补发尚未成功的成员。原生通道在身份验证或文件传输开始后禁止静默降级。TURN、实时转发和暂存保留原手动入口。
 

@@ -14,6 +14,7 @@ extern "C" {
 // engine/session threads: do not block them and do not destroy the transfer
 // or engine from inside a callback.
 typedef struct np2p_transfer np2p_transfer_t;
+typedef struct np2p_prepared_file np2p_prepared_file_t;
 
 typedef struct {
     const char *save_dir;          // required for receiving; NULL = send-only peer rejects offers
@@ -42,6 +43,14 @@ uint64_t np2p_transfer_send_file(np2p_transfer_t *transfer, const char *file_pat
 // The optional cancellation callback is used synchronously during hashing.
 uint64_t np2p_transfer_send_file_as(np2p_transfer_t *transfer, const char *file_path,
                                     const char *name, int (*cancelled)(void *user), void *user);
+// Hash once, then share the immutable result across transfers with the same
+// chunk size. The cancellation callback is synchronous. Releasing a prepared
+// handle after the send calls return does not interrupt the background sends.
+np2p_prepared_file_t *np2p_transfer_prepare(np2p_transfer_t *transfer, const char *file_path,
+                                            int (*cancelled)(void *user), void *user);
+uint64_t np2p_transfer_send_prepared(np2p_transfer_t *transfer, const np2p_prepared_file_t *file,
+                                    const char *name);
+void np2p_prepared_file_destroy(np2p_prepared_file_t *file);
 // 0 ok, -1 on error.
 int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id);
 

@@ -42,6 +42,10 @@ struct np2p_transfer {
     np2p_transfer_config_t cfg{};
 };
 
+struct np2p_prepared_file {
+    std::shared_ptr<const p2p::PreparedFile> file;
+};
+
 extern "C" {
 
 const char *np2p_version(void) { return NATIVEP2P_CAPI_VERSION; }
@@ -415,6 +419,38 @@ uint64_t np2p_transfer_send_file_as(np2p_transfer_t *transfer, const char *file_
         return 0;
     }
 }
+
+np2p_prepared_file_t *np2p_transfer_prepare(np2p_transfer_t *transfer, const char *file_path,
+                                            int (*cancelled)(void *), void *user) {
+    if (!transfer || !transfer->engine || !file_path) {
+        fail_with("Missing transfer manager or path");
+        return nullptr;
+    }
+    try {
+        auto file = transfer->engine->transfer->prepare_file(
+            file_path, [=] { return cancelled && cancelled(user); });
+        return file ? new np2p_prepared_file{std::move(file)} : nullptr;
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return nullptr;
+    }
+}
+
+uint64_t np2p_transfer_send_prepared(np2p_transfer_t *transfer, const np2p_prepared_file_t *file,
+                                    const char *name) {
+    if (!transfer || !transfer->engine || !file || !name) {
+        fail_with("Missing transfer manager, prepared file or filename");
+        return 0;
+    }
+    try {
+        return transfer->engine->transfer->send_prepared(file->file, name);
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return 0;
+    }
+}
+
+void np2p_prepared_file_destroy(np2p_prepared_file_t *file) { delete file; }
 
 int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id) {
     if (!transfer || !transfer->engine || !transfer->engine->transfer)
