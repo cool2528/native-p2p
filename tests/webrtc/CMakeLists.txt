@@ -1,0 +1,17 @@
+add_executable(p2p_webrtc_probe probe.cpp)
+target_include_directories(p2p_webrtc_probe SYSTEM PRIVATE
+    "${PROJECT_SOURCE_DIR}/build-deps/libdatachannel/deps/json/single_include")
+add_executable(p2p_webrtc_tests peer_tests.cpp)
+foreach(target p2p_webrtc_probe p2p_webrtc_tests)
+    target_link_libraries(${target} PRIVATE p2p_webrtc)
+    if(MSVC)
+        target_compile_options(${target} PRIVATE /W4 /EHsc /permissive- /utf-8)
+        target_compile_definitions(${target} PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+    endif()
+    if(WIN32 AND openssl_runtime)
+        add_custom_command(TARGET ${target} POST_BUILD COMMAND ${CMAKE_COMMAND} -E
+            copy_if_different ${openssl_runtime} "$<TARGET_FILE_DIR:${target}>" COMMAND_EXPAND_LISTS)
+    endif()
+endforeach()
+add_test(NAME webrtc_datachannel COMMAND p2p_webrtc_tests)
+set_tests_properties(webrtc_datachannel PROPERTIES TIMEOUT 60)

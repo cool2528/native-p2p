@@ -122,6 +122,14 @@ if(WIN32 AND DEFINED OPENSSL_ROOT_DIR AND NOT OPENSSL_USE_STATIC_LIBS)
     endif()
 endif()
 enable_testing()
+option(NATIVEP2P_ENABLE_WEBRTC "Build the WebRTC DataChannel SDK" OFF)
+option(NATIVEP2P_BUILD_WEBRTC_PROBE "Build the local WebRTC interoperability test peer" OFF)
+if(NATIVEP2P_ENABLE_WEBRTC OR NATIVEP2P_BUILD_WEBRTC_PROBE)
+    add_subdirectory(src/webrtc)
+endif()
+if(NATIVEP2P_BUILD_WEBRTC_PROBE)
+    add_subdirectory(tests/webrtc)
+endif()
 add_test(NAME strategy_crypto_protocol_ice COMMAND p2p_tests)
 # The delayed ICE diagnostic case deliberately waits beyond the original 39.5s PAC,
 # and the session-engine suites add loopback stream/LAN exchanges on top.
@@ -138,7 +146,7 @@ if(NOT IOS AND NOT ANDROID)
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
             INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
-    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+    install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR} PATTERN "webrtc.*" EXCLUDE)
     install(DIRECTORY third_party/libjuice/include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
     install(EXPORT nativep2pTargets
             FILE nativep2pTargets.cmake

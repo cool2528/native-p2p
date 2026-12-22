@@ -45,6 +45,15 @@ NativeP2P 自主实现 TLS 房间信令、同 socket STUN 采样扩展、受限�
 - 许可：Apache License 2.0（Apache-2.0）；完整文本及版权声明见 [OpenSSL 3.6.3 LICENSE.txt](https://github.com/openssl/openssl/blob/openssl-3.6.3/LICENSE.txt)。
 - OpenSSL 源码未内置到本仓库，由构建环境提供。分发其动态库、静态链接产物或源码时，随包保留对应版本要求的许可证、版权及 NOTICE 等声明，遵循实际开发包所附文件。
 
+## 可选 WebRTC SDK 和互通测试
+
+`NATIVEP2P_ENABLE_WEBRTC=ON` 的 SDK 和 `NATIVEP2P_BUILD_WEBRTC_PROBE=ON` 的测试使用 libdatachannel、usrsctp 和 plog，复用仓库内的 libjuice。仅测试对端需要 nlohmann/json。默认构建不下载这些组件。固定提交见 [依赖记录](third_party/UPSTREAM.md)。随二进制提供相关许可并保留获取对应源码的链接。
+
+- [libdatachannel](https://github.com/paullouisageneau/libdatachannel/blob/af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc/LICENSE)（MPL-2.0）
+- [usrsctp](https://github.com/paullouisageneau/usrsctp/blob/6a768c4618ca2442cfda21064075f84ff94c1863/LICENSE.md)（BSD-3-Clause）
+- [plog](https://github.com/SergiusTheBest/plog/blob/94899e0b926ac1b0f4750bfbd495167b4a6ae9ef/LICENSE)（MIT）
+- [nlohmann/json](https://github.com/nlohmann/json/blob/55f93686c01528224f448c19128836e7df245f72/LICENSE.MIT)（MIT）
+
 ## Windows 运行时
 
 MSVC 构建的 Windows 程序需要匹配架构的 Microsoft Visual C++ 运行库。其来源和再分发条款由相应工具链或运行库发行包提供；本声明不为该运行库新增许可。

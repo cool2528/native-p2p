@@ -28,3 +28,16 @@ Related extension entry point: [../src/juice_ext.c](../src/juice_ext.c). Public 
 ## OpenSSL
 
 OpenSSL3 is an external build/runtime dependency and is not vendored in this repository. Use a suitable development package when building. Runtime distribution must include the matching OpenSSL license and copyright notices.
+
+## 可选 WebRTC SDK 和互通测试
+
+[准备脚本](../scripts/prepare_webrtc.py) 在忽略目录 `build-deps/libdatachannel` 中检出以下源码。子模块版本由父仓库的 Git 记录固定。使用 `--sdk-only` 可省去仅探针需要的 nlohmann/json。SDK 复用本仓库的 libjuice 和构建环境的 OpenSSL 3.5+。未修改下列第三方源码，也不拉取 libdatachannel 自带的 libjuice 或 libsrtp。
+
+| 组件 | 固定提交 | 用途 |
+|---|---|---|
+| [libdatachannel v0.25.0](https://github.com/paullouisageneau/libdatachannel) | `af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc` | WebRTC DataChannel |
+| [usrsctp](https://github.com/paullouisageneau/usrsctp) | `6a768c4618ca2442cfda21064075f84ff94c1863` | SCTP |
+| [plog](https://github.com/SergiusTheBest/plog) | `94899e0b926ac1b0f4750bfbd495167b4a6ae9ef` | 上游日志依赖 |
+| [nlohmann/json](https://github.com/nlohmann/json) | `55f93686c01528224f448c19128836e7df245f72` | 测试对端的控制消息 |
+
+构建目标及互通边界见 [改造方案](../docs/webrtc-integration.md)。各版本的许可文件见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
