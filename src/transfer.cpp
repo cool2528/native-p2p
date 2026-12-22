@@ -15,6 +15,7 @@
 #include <map>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include <thread>
 
 namespace p2p {
@@ -191,6 +192,57 @@ struct PreparedFile {
                std::filesystem::last_write_time(path, ec) == modified && !ec;
     }
 };
+
+struct FilePreparation::Impl {
+    std::shared_ptr<PreparedFile> source = std::make_shared<PreparedFile>();
+    std::ifstream file;
+    Sha256 full;
+    Bytes buffer;
+};
+
+FilePreparation::FilePreparation(const std::string &path, std::uint32_t chunk_size)
+    : impl_(std::make_unique<Impl>()) {
+    if (!chunk_size || chunk_size > kMaxChunkSize)
+        throw std::invalid_argument("invalid chunk size");
+
+    auto &source = *impl_->source;
+    source.path = std::filesystem::u8path(path);
+    source.chunk_size = chunk_size;
+    std::error_code ec;
+    source.modified = std::filesystem::last_write_time(source.path, ec);
+    impl_->file.open(source.path, std::ios::binary);
+    if (ec || !impl_->file)
+        throw std::runtime_error("cannot open source file: " + path);
+    source.total = total_ = std::filesystem::file_size(source.path, ec);
+    if (ec)
+        throw std::runtime_error("cannot determine source file size: " + path);
+    impl_->buffer.resize(static_cast<std::size_t>(std::min<std::uint64_t>(total_, chunk_size)));
+}
+
+FilePreparation::~FilePreparation() = default;
+
+std::shared_ptr<const PreparedFile> FilePreparation::step() {
+    auto &work = *impl_;
+    if (!work.source)
+        throw std::logic_error("file preparation already finished");
+    auto &source = *work.source;
+    if (processed_ < total_) {
+        const auto length = static_cast<std::size_t>(
+            std::min<std::uint64_t>(source.chunk_size, total_ - processed_));
+        if (!work.file.read(reinterpret_cast<char *>(work.buffer.data()), static_cast<std::streamsize>(length)))
+            throw std::runtime_error("cannot read source file");
+        work.full.update(work.buffer.data(), length);
+        source.hashes.push_back(sha256_of(work.buffer.data(), length));
+        processed_ += length;
+        if (processed_ < total_)
+            return {};
+    }
+    if (!source.unchanged())
+        throw std::runtime_error("source file changed during hashing");
+    source.full_sha = work.full.finish();
+    source.root = merkle_root(source.hashes);
+    return std::move(work.source);
+}
 
 struct TransferManager::Impl {
     Session &session;
@@ -1289,54 +1341,19 @@ std::uint64_t TransferManager::send_file_as(const std::string &path, const std::
 
 std::shared_ptr<const PreparedFile> TransferManager::prepare_file(
     const std::string &path, const std::function<bool()> &cancelled) {
-    const auto chunk_size = impl_->config.chunk_size;
-    if (!chunk_size || chunk_size > kMaxChunkSize) {
-        if (impl_->cb.on_error)
-            impl_->cb.on_error(0, "invalid chunk size");
-        return {};
-    }
-    auto source = std::make_shared<PreparedFile>();
-    source->path = std::filesystem::u8path(path);
-    source->chunk_size = chunk_size;
-    std::error_code ec;
-    source->modified = std::filesystem::last_write_time(source->path, ec);
-    std::ifstream file(source->path, std::ios::binary);
-    if (ec || !file) {
-        if (impl_->cb.on_error)
-            impl_->cb.on_error(0, "cannot open source file: " + path);
-        return {};
-    }
-    source->total = std::filesystem::file_size(source->path, ec);
-    if (ec) {
-        if (impl_->cb.on_error)
-            impl_->cb.on_error(0, "cannot determine source file size: " + path);
-        return {};
-    }
-    Sha256 full;
-    std::vector<std::uint8_t> buffer(chunk_size);
-    std::uint64_t hashed = 0;
-    while (hashed < source->total) {
-        if (cancelled && cancelled())
-            return {};
-        const auto length = static_cast<std::size_t>(
-            std::min<std::uint64_t>(chunk_size, source->total - hashed));
-        if (!file.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(length))) {
-            if (impl_->cb.on_error)
-                impl_->cb.on_error(0, "cannot read source file");
-            return {};
+    try {
+        FilePreparation work(path, impl_->config.chunk_size);
+        for (;;) {
+            if (cancelled && cancelled())
+                return {};
+            if (auto file = work.step())
+                return file;
         }
-        full.update(buffer.data(), length);
-        source->hashes.push_back(sha256_of(buffer.data(), length));
-        hashed += length;
-    }
-    if (!source->unchanged()) {
+    } catch (const std::exception &e) {
         if (impl_->cb.on_error)
-            impl_->cb.on_error(0, "source file changed during hashing");
+            impl_->cb.on_error(0, e.what());
         return {};
     }
-    source->full_sha = full.finish();
-    source->root = merkle_root(source->hashes);
-    return source;
 }
 
 std::uint64_t TransferManager::send_prepared(std::shared_ptr<const PreparedFile> file,

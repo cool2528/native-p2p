@@ -10,6 +10,28 @@ namespace p2p {
 
 struct PreparedFile;
 
+// Builds the same immutable manifest as TransferManager::prepare_file, without
+// borrowing a Session. A scheduler can yield, pause or cancel between chunks.
+class FilePreparation {
+  public:
+    FilePreparation(const std::string &path, std::uint32_t chunk_size);
+    ~FilePreparation();
+    FilePreparation(const FilePreparation &) = delete;
+    FilePreparation &operator=(const FilePreparation &) = delete;
+
+    // Processes at most one chunk. Returns null while more work is needed.
+    // Do not call again after success or an exception.
+    std::shared_ptr<const PreparedFile> step();
+    std::uint64_t processed() const { return processed_; }
+    std::uint64_t total() const { return total_; }
+
+  private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+    std::uint64_t processed_ = 0;
+    std::uint64_t total_ = 0;
+};
+
 struct TransferMeta {
     std::uint64_t transfer_id = 0;
     std::string name;

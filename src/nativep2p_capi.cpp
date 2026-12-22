@@ -3,7 +3,7 @@
 #include "nativep2p/transfer.h"
 
 #ifndef NATIVEP2P_CAPI_VERSION
-#define NATIVEP2P_CAPI_VERSION "0.4.0"
+#define NATIVEP2P_CAPI_VERSION "0.4.1"
 #endif
 
 #include "p2p/session.hpp"
@@ -45,6 +45,10 @@ struct np2p_transfer {
 
 struct np2p_prepared_file {
     std::shared_ptr<const p2p::PreparedFile> file;
+};
+
+struct np2p_file_preparation {
+    p2p::FilePreparation work;
 };
 
 struct np2p_identity {
@@ -467,6 +471,40 @@ np2p_prepared_file_t *np2p_transfer_prepare(np2p_transfer_t *transfer, const cha
         return nullptr;
     }
 }
+
+np2p_file_preparation_t *np2p_file_preparation_create(const char *file_path, uint32_t chunk_size) {
+    if (!file_path) {
+        fail_with("Missing source path");
+        return nullptr;
+    }
+    try {
+        return new np2p_file_preparation{
+            p2p::FilePreparation(file_path, chunk_size ? chunk_size : p2p::TransferConfig{}.chunk_size)};
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return nullptr;
+    }
+}
+
+int np2p_file_preparation_step(np2p_file_preparation_t *preparation, uint64_t *processed,
+                               uint64_t *total, np2p_prepared_file_t **result) {
+    if (!preparation || !processed || !total || !result)
+        return fail_with("Missing file preparation or output");
+    *result = nullptr;
+    try {
+        auto file = preparation->work.step();
+        *processed = preparation->work.processed();
+        *total = preparation->work.total();
+        if (!file)
+            return 0;
+        *result = new np2p_prepared_file{std::move(file)};
+        return 1;
+    } catch (const std::exception &e) {
+        return fail_with(e.what());
+    }
+}
+
+void np2p_file_preparation_destroy(np2p_file_preparation_t *preparation) { delete preparation; }
 
 uint64_t np2p_transfer_send_prepared(np2p_transfer_t *transfer, const np2p_prepared_file_t *file,
                                     const char *name) {

@@ -414,6 +414,23 @@ int run_transfer_tests() {
               "cancelled manifest returned a file");
         auto *prepared = np2p_transfer_prepare(offer_xfer, source.c_str(), nullptr, nullptr);
         check(prepared != nullptr, "C ABI prepare failed");
+        np2p_prepared_file_destroy(prepared);
+
+        // A host can stop after any chunk without owning a transfer manager.
+        std::uint64_t processed = 0, total = 0;
+        auto *work = np2p_file_preparation_create(source.c_str(), 65536);
+        check(work && np2p_file_preparation_step(work, &processed, &total, &prepared) == 0 &&
+                  processed == 65536 && total == 200000 && !prepared,
+              "incremental preparation did not yield after one chunk");
+        np2p_file_preparation_destroy(work);
+        work = np2p_file_preparation_create(source.c_str(), 65536);
+        for (std::uint64_t expected : {65536, 131072, 196608, 200000}) {
+            const int status = np2p_file_preparation_step(work, &processed, &total, &prepared);
+            check(status == (expected == total ? 1 : 0) && processed == expected && total == 200000 &&
+                      (prepared != nullptr) == (status == 1),
+                  "wrong preparation progress/result");
+        }
+        np2p_file_preparation_destroy(work);
         const auto tid = np2p_transfer_send_prepared(offer_xfer, prepared, "prepared.bin");
         check(tid != 0, "C ABI send prepared failed");
         check(np2p_transfer_set_paused(offer_xfer, tid, 1) == 1, "could not pause");
@@ -425,9 +442,27 @@ int run_transfer_tests() {
               "prepared transfer timed out");
         check(read_all(dst_dir / "prepared.bin") == read_all(source), "prepared payload mismatch");
         const auto modified = std::filesystem::last_write_time(source);
+        work = np2p_file_preparation_create(source.c_str(), 65536);
+        np2p_prepared_file_t *changed = nullptr;
+        check(np2p_file_preparation_step(work, &processed, &total, &changed) == 0,
+              "failed to start stale file test");
         std::filesystem::last_write_time(source, modified - std::chrono::seconds(30));
+        int result;
+        do {
+            result = np2p_file_preparation_step(work, &processed, &total, &changed);
+        } while (result == 0);
+        check(result == -1 && !changed, "a file changed during preparation produced a manifest");
+        np2p_file_preparation_destroy(work);
         check(np2p_transfer_send_prepared(offer_xfer, prepared, "stale.bin") == 0,
               "changed file reused a stale manifest");
+        np2p_prepared_file_destroy(prepared);
+        const auto empty = (src_dir / "empty.bin").string();
+        write_pattern_file(empty, 0, 0);
+        work = np2p_file_preparation_create(empty.c_str(), 0);
+        check(work && np2p_file_preparation_step(work, &processed, &total, &prepared) == 1 &&
+                  processed == 0 && total == 0 && prepared,
+              "empty file must produce one complete manifest");
+        np2p_file_preparation_destroy(work);
         np2p_prepared_file_destroy(prepared);
         np2p_transfer_destroy(offer_xfer);
         np2p_transfer_destroy(answer_xfer);

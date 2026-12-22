@@ -15,6 +15,7 @@ extern "C" {
 // or engine from inside a callback.
 typedef struct np2p_transfer np2p_transfer_t;
 typedef struct np2p_prepared_file np2p_prepared_file_t;
+typedef struct np2p_file_preparation np2p_file_preparation_t;
 
 typedef struct {
     const char *save_dir;          // required for receiving; NULL = send-only peer rejects offers
@@ -54,6 +55,17 @@ uint64_t np2p_transfer_send_file_as(np2p_transfer_t *transfer, const char *file_
 // handle after the send calls return does not interrupt the background sends.
 np2p_prepared_file_t *np2p_transfer_prepare(np2p_transfer_t *transfer, const char *file_path,
                                             int (*cancelled)(void *user), void *user);
+// Independent of any engine. Use the sending manager's chunk size (0 = default).
+// One caller at a time. Each step processes at most one chunk and sets both
+// byte counts. Returns 0 while pending, 1 with an owned *result on completion
+// (including an empty file), or -1 on error. Only step again after a 0.
+// Destroy the preparation after success, error or cancellation. The completed
+// result is independent and must be released with np2p_prepared_file_destroy.
+np2p_file_preparation_t *np2p_file_preparation_create(const char *file_path, uint32_t chunk_size);
+int np2p_file_preparation_step(np2p_file_preparation_t *preparation, uint64_t *processed,
+                               uint64_t *total, np2p_prepared_file_t **result);
+void np2p_file_preparation_destroy(np2p_file_preparation_t *preparation);
+
 uint64_t np2p_transfer_send_prepared(np2p_transfer_t *transfer, const np2p_prepared_file_t *file,
                                     const char *name);
 void np2p_prepared_file_destroy(np2p_prepared_file_t *file);
