@@ -28,6 +28,9 @@ struct TransferConfig {
     // Fallback handlers for non-transfer streams sharing this session.
     std::function<void(std::uint32_t stream_id, const Bytes &data)> host_on_stream_data;
     std::function<void(std::uint32_t stream_id)> host_on_stream_eof;
+    // Both hosts must opt in. Distinguishes simultaneous transfers with
+    // identical content when each file has a unique name on the wire.
+    bool named_transfer_ids = false;
 };
 
 struct TransferCallbacks {
@@ -71,6 +74,11 @@ class TransferManager {
 
     // Starts sending in the background; returns the transfer id (0 on error).
     std::uint64_t send_file(const std::string &path);
+    // UTF-8 source path. A host can use an opaque file ID on the wire so the
+    // local path never becomes a remote save path. The cancellation predicate
+    // is called only while hashing, before this function returns.
+    std::uint64_t send_file_as(const std::string &path, const std::string &name,
+                               const std::function<bool()> &cancelled = {});
     void cancel(std::uint64_t transfer_id);
 
   private:

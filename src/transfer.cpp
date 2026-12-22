@@ -161,11 +161,12 @@ void bitmap_set(std::vector<std::uint8_t> &bitmap, std::uint64_t index) {
 }
 
 std::string sanitize_name(const std::string &name) {
-    const std::string base = std::filesystem::path(name).filename().string();
+    const auto sep = name.find_last_of("/\\");
+    const std::string base = sep == std::string::npos ? name : name.substr(sep + 1);
     if (base.empty() || base == "." || base == "..")
         return {};
     for (const unsigned char c : base)
-        if (c < 0x20 || c == '/' || c == '\\')
+        if (c < 0x20 || c == ':' || c == '/' || c == '\\')
             return {};
     return base;
 }
@@ -182,6 +183,18 @@ struct TransferManager::Impl {
     TransferCallbacks cb;
     std::atomic<bool> stopping{false};
     std::atomic<std::uint32_t> next_app_stream_{1};
+
+    std::uint64_t transfer_id(const Hash &content, const std::string &name) const {
+        auto digest = content;
+        if (config.named_transfer_ids) {
+            Sha256 hash;
+            hash.update(content.data(), content.size());
+            hash.update(name.data(), name.size());
+            digest = hash.finish();
+        }
+        const auto tid = hash_first_u64(digest);
+        return tid ? tid : 1; // 0 is reserved as the error sentinel
+    }
 
     struct SendTransfer {
         std::uint64_t tid = 0;
@@ -216,6 +229,7 @@ struct TransferManager::Impl {
         std::filesystem::path part_path;
         std::filesystem::path state_path;
         std::filesystem::path final_path;
+        std::ofstream part; // writer only, released with this transfer on cancel
         std::vector<std::uint8_t> bitmap;
         std::uint64_t verified_bytes = 0;
         std::atomic<bool> cancelled{false};
@@ -266,7 +280,6 @@ struct TransferManager::Impl {
     std::mutex write_mutex;
     std::condition_variable write_cv;
     std::condition_variable write_space_cv;
-    std::map<std::uint64_t, std::ofstream> part_streams; // writer thread only
 
     // Lifetime guard for the Session callbacks installed below: the Session
     // may invoke them on its worker/QUIC thread while this manager is being
@@ -549,7 +562,8 @@ struct TransferManager::Impl {
         put_u32_value(out, recv->chunk_size);
         out.insert(out.end(), recv->root.begin(), recv->root.end());
         out.insert(out.end(), recv->bitmap.begin(), recv->bitmap.end());
-        const auto tmp_path = recv->state_path.string() + ".tmp";
+        auto tmp_path = recv->state_path;
+        tmp_path += ".tmp";
         std::ofstream file(tmp_path, std::ios::binary | std::ios::trunc);
         if (!file)
             return;
@@ -642,10 +656,19 @@ struct TransferManager::Impl {
         recv->chunk_hashes = offer.chunk_hashes;
         recv->root = offer.root;
         recv->bitmap.assign(static_cast<std::size_t>((offer.chunk_count + 7) / 8), 0);
-        const std::filesystem::path dir(config.save_dir);
-        recv->final_path = dir / name;
-        recv->part_path = dir / (name + ".np2p.part");
-        recv->state_path = dir / (name + ".np2p.state");
+        const auto dir = std::filesystem::u8path(config.save_dir);
+        try {
+            recv->final_path = dir / std::filesystem::u8path(name);
+        } catch (const std::filesystem::filesystem_error &) {
+            Bytes payload;
+            put_u64(payload, offer.tid);
+            send_control(3, payload);
+            return;
+        }
+        recv->part_path = recv->final_path;
+        recv->part_path += ".np2p.part";
+        recv->state_path = recv->final_path;
+        recv->state_path += ".np2p.state";
         std::error_code ec;
         std::filesystem::create_directories(dir, ec);
         bool loaded = load_state(recv);
@@ -718,21 +741,7 @@ struct TransferManager::Impl {
             receives[recv->tid] = recv;
         }
         if (recv->chunk_count == 0) {
-            // Empty file: finalize immediately.
-            std::ofstream final_file(recv->final_path, std::ios::binary | std::ios::trunc);
-            final_file.close();
-            std::filesystem::remove(recv->part_path, ec);
-            std::filesystem::remove(recv->state_path, ec);
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                receives.erase(recv->tid);
-            }
-            Bytes done_payload;
-            put_u64(done_payload, recv->tid);
-            done_payload.push_back(1);
-            send_control(5, done_payload);
-            if (cb.on_complete)
-                cb.on_complete(recv->tid, recv->final_path.string(), to_hex(sha256_of("", 0)));
+            finalize_receive(recv);
             return;
         }
         persist_state(recv);
@@ -750,13 +759,8 @@ struct TransferManager::Impl {
     }
 
     void finalize_receive(const std::shared_ptr<RecvTransfer> &recv) {
-        // Strictly runs on writer_thread (exclusive owner of part_streams).
-        auto it = part_streams.find(recv->tid);
-        if (it != part_streams.end()) {
-            it->second.flush();
-            it->second.close();
-            part_streams.erase(it);
-        }
+        if (recv->part.is_open())
+            recv->part.close();
         bool ok = false;
         Hash full_sha{};
         try {
@@ -764,6 +768,8 @@ struct TransferManager::Impl {
             std::ifstream part(recv->part_path, std::ios::binary);
             std::vector<char> buffer(1 << 20); // heap: writer stacks are small
             while (part) {
+                if (stopping || recv->cancelled)
+                    return;
                 part.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
                 const std::streamsize got = part.gcount();
                 if (got > 0)
@@ -771,10 +777,8 @@ struct TransferManager::Impl {
             }
             full_sha = hasher.finish();
             const auto root = merkle_root(recv->chunk_hashes);
-            std::uint64_t expected_tid = hash_first_u64(full_sha);
-            if (expected_tid == 0)
-                expected_tid = 1;
-            ok = expected_tid == recv->tid && root == recv->root;
+            const auto expected_tid = transfer_id(full_sha, recv->name);
+            ok = part.eof() && expected_tid == recv->tid && root == recv->root;
         } catch (...) {
             ok = false;
         }
@@ -807,18 +811,15 @@ struct TransferManager::Impl {
         }
         if (ok) {
             if (cb.on_complete)
-                cb.on_complete(recv->tid, recv->final_path.string(), to_hex(full_sha));
+                cb.on_complete(recv->tid, recv->final_path.u8string(), to_hex(full_sha));
         } else if (cb.on_error) {
             cb.on_error(recv->tid, error_reason);
         }
     }
 
     void fail_receive_disk(const std::shared_ptr<RecvTransfer> &recv, const std::string &reason) {
-        auto it = part_streams.find(recv->tid);
-        if (it != part_streams.end()) {
-            it->second.close();
-            part_streams.erase(it);
-        }
+        if (recv->part.is_open())
+            recv->part.close();
         recv->cancelled = true;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -859,7 +860,7 @@ struct TransferManager::Impl {
             }
             if (!recv || recv->cancelled)
                 continue;
-            std::ofstream &part = part_streams[job.tid];
+            std::ofstream &part = recv->part;
             if (!part.is_open())
                 part.open(recv->part_path, std::ios::binary | std::ios::in | std::ios::out);
             if (!part) {
@@ -947,7 +948,7 @@ struct TransferManager::Impl {
                 return;
             }
         }
-        std::ifstream file(send->path, std::ios::binary);
+        std::ifstream file(std::filesystem::u8path(send->path), std::ios::binary);
         if (!file) {
             report_send_error(send, "cannot open source file");
             erase_sender(send);
@@ -1223,13 +1224,18 @@ TransferManager::TransferManager(Session &session, TransferConfig config, Transf
 TransferManager::~TransferManager() = default;
 
 std::uint64_t TransferManager::send_file(const std::string &path) {
+    return send_file_as(path, std::filesystem::u8path(path).filename().u8string());
+}
+
+std::uint64_t TransferManager::send_file_as(const std::string &path, const std::string &name,
+                                            const std::function<bool()> &cancelled) {
     const std::uint32_t chunk_size = impl_->config.chunk_size;
     if (chunk_size == 0 || chunk_size > kMaxChunkSize) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(0, "invalid chunk size");
         return 0;
     }
-    std::ifstream file(path, std::ios::binary);
+    std::ifstream file(std::filesystem::u8path(path), std::ios::binary);
     if (!file) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(0, "cannot open source file: " + path);
@@ -1248,6 +1254,8 @@ std::uint64_t TransferManager::send_file(const std::string &path) {
     std::vector<Hash> hashes;
     std::vector<std::uint8_t> buffer(chunk_size);
     while (file) {
+        if (cancelled && cancelled())
+            return 0;
         file.read(reinterpret_cast<char *>(buffer.data()), static_cast<std::streamsize>(chunk_size));
         const std::streamsize got = file.gcount();
         if (got <= 0)
@@ -1258,17 +1266,14 @@ std::uint64_t TransferManager::send_file(const std::string &path) {
             break;
     }
     const Hash full_sha = full.finish();
-    std::uint64_t tid = hash_first_u64(full_sha);
-    if (tid == 0)
-        tid = 1; // 0 is reserved as the error sentinel
+    const auto tid = impl_->transfer_id(full_sha, name);
     impl_->reap_finished_senders();
-    const std::string name = std::filesystem::path(path).filename().string();
     if (name.size() > 512) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(tid, "file name too long");
         return 0;
     }
-    if (name.empty()) {
+    if (name.empty() || name != sanitize_name(name)) {
         if (impl_->cb.on_error)
             impl_->cb.on_error(tid, "invalid file name");
         return 0;

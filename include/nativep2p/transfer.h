@@ -38,6 +38,10 @@ void np2p_transfer_destroy(np2p_transfer_t *transfer);
 // Returns the transfer id (nonzero) or 0 on error. Hashing the file happens
 // synchronously before the background send starts.
 uint64_t np2p_transfer_send_file(np2p_transfer_t *transfer, const char *file_path);
+// Send a UTF-8 source path under a single, caller-selected wire filename.
+// The optional cancellation callback is used synchronously during hashing.
+uint64_t np2p_transfer_send_file_as(np2p_transfer_t *transfer, const char *file_path,
+                                    const char *name, int (*cancelled)(void *user), void *user);
 // 0 ok, -1 on error.
 int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id);
 

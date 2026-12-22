@@ -319,7 +319,27 @@ uint64_t np2p_transfer_send_file(np2p_transfer_t *transfer, const char *file_pat
         fail_with("transfer manager is not attached");
         return 0;
     }
-    return transfer->engine->transfer->send_file(file_path);
+    try {
+        return transfer->engine->transfer->send_file(file_path);
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return 0;
+    }
+}
+
+uint64_t np2p_transfer_send_file_as(np2p_transfer_t *transfer, const char *file_path,
+                                    const char *name, int (*cancelled)(void *), void *user) {
+    if (!transfer || !transfer->engine || !file_path || !name) {
+        fail_with("Missing transfer manager, path or filename");
+        return 0;
+    }
+    try {
+        return transfer->engine->transfer->send_file_as(
+            file_path, name, [=] { return cancelled && cancelled(user); });
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return 0;
+    }
 }
 
 int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id) {
