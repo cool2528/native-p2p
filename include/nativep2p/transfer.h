@@ -33,6 +33,12 @@ typedef struct {
 } np2p_transfer_config_t;
 
 np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer_config_t *config);
+// Same configuration layout as create(). Optional notifications of the
+// remote sender's pause state, on the authenticated control stream.
+typedef void (*np2p_on_pause_t)(void *user, uint64_t transfer_id, int paused);
+np2p_transfer_t *np2p_transfer_create_with_pause(np2p_engine_t *engine,
+                                                 const np2p_transfer_config_t *config,
+                                                 np2p_on_pause_t on_pause);
 // NULL on error (np2p_last_error() describes it). Only one transfer manager may
 // be attached to an engine at a time; a second attach fails with NULL.
 void np2p_transfer_destroy(np2p_transfer_t *transfer);
@@ -51,6 +57,9 @@ np2p_prepared_file_t *np2p_transfer_prepare(np2p_transfer_t *transfer, const cha
 uint64_t np2p_transfer_send_prepared(np2p_transfer_t *transfer, const np2p_prepared_file_t *file,
                                     const char *name);
 void np2p_prepared_file_destroy(np2p_prepared_file_t *file);
+// Pause/resume new reads on one outgoing file. Already queued data may drain.
+// Returns 1 if active, 0 if already finished or absent, -1 on error.
+int np2p_transfer_set_paused(np2p_transfer_t *transfer, uint64_t transfer_id, int paused);
 // 0 ok, -1 on error.
 int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id);
 

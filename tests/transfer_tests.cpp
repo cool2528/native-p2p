@@ -325,6 +325,7 @@ int run_transfer_tests() {
         struct CapiState {
             std::atomic<int> completed{0};
             std::atomic<int> errors{0};
+            std::atomic<int> pauses{0};
             std::mutex mutex;
             std::string done_path;
         };
@@ -373,7 +374,12 @@ int run_transfer_tests() {
         acfg.on_complete = ocfg.on_complete;
         acfg.on_error = ocfg.on_error;
         acfg.user = &recv_state;
-        np2p_transfer_t *answer_xfer = np2p_transfer_create(answer, &acfg);
+        np2p_transfer_t *answer_xfer = np2p_transfer_create_with_pause(
+            answer, &acfg, [](void *user, std::uint64_t, int paused) {
+                auto &events = static_cast<CapiState *>(user)->pauses;
+                if ((events == 0 && paused) || (events == 1 && !paused))
+                    ++events;
+            });
         check(answer_xfer != nullptr, "C ABI answer transfer create failed");
         // A second manager on the same engine must be refused.
         check(np2p_transfer_create(answer, &acfg) == nullptr, "duplicate C ABI transfer accepted");
@@ -408,8 +414,13 @@ int run_transfer_tests() {
               "cancelled manifest returned a file");
         auto *prepared = np2p_transfer_prepare(offer_xfer, source.c_str(), nullptr, nullptr);
         check(prepared != nullptr, "C ABI prepare failed");
-        check(np2p_transfer_send_prepared(offer_xfer, prepared, "prepared.bin") != 0,
-              "C ABI send prepared failed");
+        const auto tid = np2p_transfer_send_prepared(offer_xfer, prepared, "prepared.bin");
+        check(tid != 0, "C ABI send prepared failed");
+        check(np2p_transfer_set_paused(offer_xfer, tid, 1) == 1, "could not pause");
+        check(wait_until([&] { return recv_state.pauses == 1; }, 10), "receiver did not see pause");
+        check(recv_state.completed == 1 && send_state.completed == 1, "paused file completed");
+        check(np2p_transfer_set_paused(offer_xfer, tid, 0) == 1, "could not resume");
+        check(wait_until([&] { return recv_state.pauses == 2; }, 10), "receiver did not see resume");
         check(wait_until([&] { return recv_state.completed == 2 && send_state.completed == 2; }, 30),
               "prepared transfer timed out");
         check(read_all(dst_dir / "prepared.bin") == read_all(source), "prepared payload mismatch");
@@ -519,6 +530,7 @@ int run_transfer_tests() {
         // Reverse destruction order: engine first, then transfer handle.
         np2p_engine_destroy(engine);
         check(np2p_transfer_cancel(xfer, 1) == -1, "T6 cancel on detached transfer succeeded");
+        check(np2p_transfer_set_paused(xfer, 1, 1) == -1, "T6 pause on detached transfer succeeded");
         np2p_transfer_destroy(xfer);
     }
 

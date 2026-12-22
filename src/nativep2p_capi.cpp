@@ -320,6 +320,12 @@ int np2p_connected(np2p_engine_t *engine) {
 }
 
 np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer_config_t *config) {
+    return np2p_transfer_create_with_pause(engine, config, nullptr);
+}
+
+np2p_transfer_t *np2p_transfer_create_with_pause(np2p_engine_t *engine,
+                                                 const np2p_transfer_config_t *config,
+                                                 np2p_on_pause_t on_pause) {
     if (!engine || !engine->session) {
         fail_with("engine is null");
         return nullptr;
@@ -352,6 +358,10 @@ np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer
             cfg.host_on_stream_eof = [raw](std::uint32_t id) { raw->cfg.on_stream_eof(raw->cfg.user, id); };
         p2p::TransferCallbacks cb;
         np2p_transfer *raw_transfer = transfer.get();
+        if (on_pause)
+            cb.on_pause = [raw_transfer, on_pause](std::uint64_t tid, bool paused) {
+                on_pause(raw_transfer->cfg.user, tid, paused ? 1 : 0);
+            };
         if (tcfg->on_offer)
             cb.on_offer = [raw_transfer](const p2p::TransferMeta &meta) {
                 return raw_transfer->cfg.on_offer(raw_transfer->cfg.user, meta.transfer_id, meta.name.c_str(),
@@ -451,6 +461,12 @@ uint64_t np2p_transfer_send_prepared(np2p_transfer_t *transfer, const np2p_prepa
 }
 
 void np2p_prepared_file_destroy(np2p_prepared_file_t *file) { delete file; }
+
+int np2p_transfer_set_paused(np2p_transfer_t *transfer, uint64_t transfer_id, int paused) {
+    if (!transfer || !transfer->engine || !transfer->engine->transfer)
+        return fail_with("transfer manager is not attached");
+    return transfer->engine->transfer->set_paused(transfer_id, paused != 0) ? 1 : 0;
+}
 
 int np2p_transfer_cancel(np2p_transfer_t *transfer, uint64_t transfer_id) {
     if (!transfer || !transfer->engine || !transfer->engine->transfer)

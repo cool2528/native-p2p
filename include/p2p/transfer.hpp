@@ -43,6 +43,7 @@ struct TransferCallbacks {
     std::function<void(std::uint64_t transfer_id, const std::string &path,
                        const std::string &sha256_hex)> on_complete;
     std::function<void(std::uint64_t transfer_id, const std::string &error)> on_error;
+    std::function<void(std::uint64_t transfer_id, bool paused)> on_pause;
 };
 
 // GB-scale reliable file transfer over Session streams (legacy or QUIC).
@@ -85,6 +86,7 @@ class TransferManager {
     std::shared_ptr<const PreparedFile> prepare_file(const std::string &path,
                                                      const std::function<bool()> &cancelled = {});
     std::uint64_t send_prepared(std::shared_ptr<const PreparedFile> file, const std::string &name);
+    bool set_paused(std::uint64_t transfer_id, bool paused);
     void cancel(std::uint64_t transfer_id);
 
   private:

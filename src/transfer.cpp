@@ -216,6 +216,7 @@ struct TransferManager::Impl {
         std::shared_ptr<const PreparedFile> file;
         std::vector<std::uint8_t> have_bitmap;
         bool resume_received = false;
+        bool paused = false;
         bool done = false;
         bool failed = false;
         std::atomic<bool> cancelled{false};
@@ -339,6 +340,7 @@ struct TransferManager::Impl {
                     pending_sends.push_back(send);
             }
             for (const auto &send : pending_sends) {
+                std::lock_guard<std::mutex> lock(send->mutex);
                 send->cancelled = true;
                 send->cv.notify_all();
             }
@@ -382,6 +384,13 @@ struct TransferManager::Impl {
         frame.push_back(type);
         frame.insert(frame.end(), payload.begin(), payload.end());
         (void)session.stream_write(0, frame);
+    }
+
+    void send_pause(const SendTransfer &send) {
+        Bytes payload;
+        put_u64(payload, send.tid);
+        payload.push_back(send.paused ? 1 : 0);
+        send_control(8, payload);
     }
 
     void handle_stream_data(std::uint32_t stream_id, const Bytes &data) {
@@ -972,6 +981,14 @@ struct TransferManager::Impl {
         if (!file)
             return source_failed();
         auto send_chunk = [&](std::uint64_t index, bool retry) -> bool {
+            {
+                std::unique_lock<std::mutex> lock(send->mutex);
+                send->cv.wait(lock, [&] {
+                    return !send->paused || send->cancelled || send->failed || send->done || stopping;
+                });
+                if (send->failed || send->done)
+                    return true;
+            }
             if (send->cancelled || stopping || !source.unchanged())
                 return false;
             const std::uint64_t offset = index * source.chunk_size;
@@ -1105,6 +1122,9 @@ struct TransferManager::Impl {
                 std::lock_guard<std::mutex> lock(send->mutex);
                 send->have_bitmap = bitmap;
                 send->resume_received = true;
+                // The receiver registers the offer before returning its bitmap.
+                if (send->paused)
+                    send_pause(*send);
                 send->cv.notify_all();
             }
             break;
@@ -1225,6 +1245,20 @@ struct TransferManager::Impl {
                 if (cb.on_error)
                     cb.on_error(tid, "transfer cancelled by peer");
             }
+            break;
+        }
+        case 8: { // Sender pause/resume. Earlier receivers ignore this frame.
+            const auto tid = r.u64();
+            const auto paused = r.u8();
+            r.done();
+            if (paused > 1 || !cb.on_pause)
+                return;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                if (!receives.count(tid))
+                    return;
+            }
+            cb.on_pause(tid, paused != 0);
             break;
         }
         default:
@@ -1366,6 +1400,27 @@ std::uint64_t TransferManager::send_prepared(std::shared_ptr<const PreparedFile>
         impl_->sender_threads.push_back(std::move(entry));
     }
     return tid;
+}
+
+bool TransferManager::set_paused(std::uint64_t transfer_id, bool paused) {
+    std::shared_ptr<Impl::SendTransfer> send;
+    {
+        std::lock_guard<std::mutex> lock(impl_->mutex);
+        auto it = impl_->sends.find(transfer_id);
+        if (it == impl_->sends.end())
+            return false;
+        send = it->second;
+    }
+    std::lock_guard<std::mutex> lock(send->mutex);
+    if (send->cancelled || send->done || send->failed)
+        return false;
+    if (send->paused != paused) {
+        send->paused = paused;
+        if (send->resume_received)
+            impl_->send_pause(*send);
+        send->cv.notify_all();
+    }
+    return true;
 }
 
 void TransferManager::cancel(std::uint64_t transfer_id) {
