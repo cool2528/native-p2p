@@ -66,6 +66,9 @@ struct TransferCallbacks {
                        const std::string &sha256_hex)> on_complete;
     std::function<void(std::uint64_t transfer_id, const std::string &error)> on_error;
     std::function<void(std::uint64_t transfer_id, bool paused)> on_pause;
+    // Local IO progress only. Resume verification runs before on_offer.
+    std::function<void(std::uint64_t transfer_id, const std::string &name, bool resuming,
+                       std::uint64_t processed, std::uint64_t total)> on_verify;
 };
 
 // GB-scale reliable file transfer over Session streams (legacy or QUIC).

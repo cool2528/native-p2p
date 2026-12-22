@@ -352,6 +352,12 @@ np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer
 np2p_transfer_t *np2p_transfer_create_with_pause(np2p_engine_t *engine,
                                                  const np2p_transfer_config_t *config,
                                                  np2p_on_pause_t on_pause) {
+    return np2p_transfer_create_with_events(engine, config, on_pause, nullptr);
+}
+
+np2p_transfer_t *np2p_transfer_create_with_events(np2p_engine_t *engine,
+                                                  const np2p_transfer_config_t *config,
+                                                  np2p_on_pause_t on_pause, np2p_on_verify_t on_verify) {
     if (!engine || !engine->session) {
         fail_with("engine is null");
         return nullptr;
@@ -387,6 +393,11 @@ np2p_transfer_t *np2p_transfer_create_with_pause(np2p_engine_t *engine,
         if (on_pause)
             cb.on_pause = [raw_transfer, on_pause](std::uint64_t tid, bool paused) {
                 on_pause(raw_transfer->cfg.user, tid, paused ? 1 : 0);
+            };
+        if (on_verify)
+            cb.on_verify = [raw_transfer, on_verify](std::uint64_t tid, const std::string &name,
+                                                     bool resuming, std::uint64_t processed, std::uint64_t total) {
+                on_verify(raw_transfer->cfg.user, tid, name.c_str(), resuming ? 1 : 0, processed, total);
             };
         if (tcfg->on_offer)
             cb.on_offer = [raw_transfer](const p2p::TransferMeta &meta) {

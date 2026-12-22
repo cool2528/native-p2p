@@ -113,6 +113,8 @@ struct PairState {
     std::uint64_t offer_total = 0;
     std::uint64_t offer_chunks = 0;
     std::uint64_t offer_resume = 0;
+    std::atomic<std::uint64_t> resumed_checked{0};
+    std::atomic<std::uint64_t> final_checked{0};
     std::string host_bytes;
     bool host_eof = false;
     // Set by the test body after the pair exists; read on the writer thread.
@@ -158,6 +160,15 @@ Pair make_pair(const std::string &room, std::uint16_t port, const std::filesyste
         state.host_eof = true;
     };
     TransferCallbacks acb_t;
+    acb_t.on_verify = [&](std::uint64_t tid, const std::string &, bool resuming,
+                          std::uint64_t done, std::uint64_t total) {
+        if (resuming && done == 0) {
+            if (TransferManager *tm = state.cancel_target.load())
+                tm->cancel(tid);
+        }
+        if (done == total)
+            (resuming ? state.resumed_checked : state.final_checked) = done;
+    };
     acb_t.on_offer = [&](const TransferMeta &meta) {
         std::lock_guard<std::mutex> lock(state.mutex);
         state.offer_total = meta.total_size;
@@ -293,6 +304,20 @@ int run_transfer_tests() {
         check(std::filesystem::exists(part) && std::filesystem::exists(state_file),
               "resume artifacts missing after interruption");
         check(std::filesystem::file_size(part) == 8 * 16384, "part file not pre-sized");
+        {
+            PairState interrupted;
+            Pair pair = make_pair("xfer-2-check", broker_port, dst_dir, 16384, interrupted);
+            interrupted.cancel_target = pair.answer_tm.get();
+            check(pair.offer_tm->send_file((src_dir / "big.bin").string()) != 0,
+                  "interrupted resume failed to start");
+            check(wait_until([&] { return interrupted.send_errors.load() == 1; }, 15),
+                  "verifying a partial file did not respond to cancellation");
+            teardown(pair);
+            check(interrupted.offer_total == 0 && interrupted.recv_completed == 0 &&
+                      interrupted.resumed_checked == 0 && std::filesystem::exists(state_file),
+                  "cancelled verification accepted the offer or lost resume state");
+        }
+        state.cancel_target = nullptr;
         state.send_errors = 0;
         state.recv_errors = 0;
         {
@@ -310,6 +335,8 @@ int run_transfer_tests() {
             std::lock_guard<std::mutex> lock(state.mutex);
             check(state.offer_resume >= 16384, "resume did not report already-verified bytes");
             check(state.offer_resume < 8 * 16384, "resume claimed the whole file was already present");
+            check(state.resumed_checked == state.offer_resume && state.final_checked == 8 * 16384,
+                  "wrong partial or final verification progress");
         }
     }
 
@@ -326,6 +353,7 @@ int run_transfer_tests() {
             std::atomic<int> completed{0};
             std::atomic<int> errors{0};
             std::atomic<int> pauses{0};
+            std::atomic<int> checks{0};
             std::mutex mutex;
             std::string done_path;
         };
@@ -374,11 +402,16 @@ int run_transfer_tests() {
         acfg.on_complete = ocfg.on_complete;
         acfg.on_error = ocfg.on_error;
         acfg.user = &recv_state;
-        np2p_transfer_t *answer_xfer = np2p_transfer_create_with_pause(
+        np2p_transfer_t *answer_xfer = np2p_transfer_create_with_events(
             answer, &acfg, [](void *user, std::uint64_t, int paused) {
                 auto &events = static_cast<CapiState *>(user)->pauses;
                 if ((events == 0 && paused) || (events == 1 && !paused))
                     ++events;
+            },
+            [](void *user, std::uint64_t tid, const char *name, int resuming,
+               std::uint64_t done, std::uint64_t total) {
+                if (tid && *name && !resuming && done == total && total == 200000)
+                    ++static_cast<CapiState *>(user)->checks;
             });
         check(answer_xfer != nullptr, "C ABI answer transfer create failed");
         // A second manager on the same engine must be refused.
@@ -441,6 +474,7 @@ int run_transfer_tests() {
         check(wait_until([&] { return recv_state.completed == 2 && send_state.completed == 2; }, 30),
               "prepared transfer timed out");
         check(read_all(dst_dir / "prepared.bin") == read_all(source), "prepared payload mismatch");
+        check(recv_state.checks == 2, "missing C ABI final verification callbacks");
         const auto modified = std::filesystem::last_write_time(source);
         work = np2p_file_preparation_create(source.c_str(), 65536);
         np2p_prepared_file_t *changed = nullptr;

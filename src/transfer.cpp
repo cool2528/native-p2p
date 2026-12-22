@@ -333,6 +333,9 @@ struct TransferManager::Impl {
     std::mutex mutex;
     std::map<std::uint64_t, std::shared_ptr<SendTransfer>> sends;
     std::map<std::uint64_t, std::shared_ptr<RecvTransfer>> receives;
+    // The single writer checks a partial file before accepting the offer.
+    // It must be cancellable, but cannot receive chunks until accepted.
+    std::shared_ptr<RecvTransfer> checking;
     std::map<std::uint32_t, InStream> instreams; // session worker thread only
     Bytes ctrl_rx;                                // session worker thread only
     std::vector<SenderThreadEntry> sender_threads; // guarded by mutex; completed entries reaped on send_file
@@ -660,8 +663,9 @@ struct TransferManager::Impl {
             if (r.hash() != recv->root)
                 return false;
             const std::size_t expected = static_cast<std::size_t>((recv->chunk_count + 7) / 8);
-            recv->bitmap = r.bytes(expected);
+            auto bitmap = r.bytes(expected);
             r.done();
+            recv->bitmap = std::move(bitmap);
             return true;
         } catch (...) {
             return false;
@@ -685,6 +689,54 @@ struct TransferManager::Impl {
             last_bytes = now_bytes;
         }
         return speed;
+    }
+
+    void report_check(const RecvTransfer &recv, bool resuming, std::uint64_t done,
+                      std::uint64_t total, Clock::time_point &next) {
+        if (!cb.on_verify)
+            return;
+        const auto now = Clock::now();
+        if (done && done < total && now < next)
+            return;
+        next = now + std::chrono::milliseconds(120);
+        cb.on_verify(recv.tid, recv.name, resuming, done, total);
+    }
+
+    void verify_partial(RecvTransfer &recv) {
+        const auto length = [&](std::uint64_t i) {
+            return static_cast<std::size_t>(
+                std::min<std::uint64_t>(recv.chunk_size, recv.total - i * recv.chunk_size));
+        };
+        std::uint64_t total = 0;
+        for (std::uint64_t i = 0; i < recv.chunk_count; ++i)
+            if (bitmap_get(recv.bitmap, i))
+                total += length(i);
+        if (!total)
+            return;
+
+        Clock::time_point next;
+        report_check(recv, true, 0, total, next);
+        std::ifstream part(recv.part_path, std::ios::binary);
+        Bytes data(recv.chunk_size);
+        std::uint64_t processed = 0;
+        for (std::uint64_t i = 0; i < recv.chunk_count; ++i) {
+            if (stopping || recv.cancelled)
+                return;
+            if (!bitmap_get(recv.bitmap, i))
+                continue;
+            const auto len = length(i);
+            part.seekg(static_cast<std::streamoff>(i * recv.chunk_size));
+            part.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(len));
+            if (static_cast<std::size_t>(part.gcount()) == len &&
+                sha256_of(data.data(), len) == recv.chunk_hashes[static_cast<std::size_t>(i)]) {
+                recv.verified_bytes += len;
+            } else {
+                part.clear();
+                recv.bitmap[static_cast<std::size_t>(i / 8)] &= static_cast<std::uint8_t>(~(1u << (i % 8)));
+            }
+            processed += len;
+            report_check(recv, true, processed, total, next);
+        }
     }
 
     void handle_offer(RecvOffer &offer) {
@@ -750,34 +802,23 @@ struct TransferManager::Impl {
             recv->bitmap.assign(static_cast<std::size_t>((offer.chunk_count + 7) / 8), 0);
         }
         if (loaded) {
-            // Re-verify previously completed chunks against the manifest.
-            std::ifstream part(recv->part_path, std::ios::binary);
-            recv->verified_bytes = 0;
-            for (std::uint64_t i = 0; i < offer.chunk_count; ++i) {
-                if (stopping.load())
-                    return;
-                if (!bitmap_get(recv->bitmap, i))
-                    continue;
-                const std::uint64_t offset = i * offer.chunk_size;
-                const std::size_t len = static_cast<std::size_t>(
-                    std::min<std::uint64_t>(offer.chunk_size, offer.total - offset));
-                Bytes data(len);
-                part.seekg(static_cast<std::streamoff>(offset));
-                part.read(reinterpret_cast<char *>(data.data()), static_cast<std::streamsize>(len));
-                const bool ok = static_cast<std::size_t>(part.gcount()) == len &&
-                                sha256_of(data.data(), data.size()) ==
-                                    offer.chunk_hashes[static_cast<std::size_t>(i)];
-                if (ok) {
-                    recv->verified_bytes += len;
-                } else {
-                    recv->bitmap[static_cast<std::size_t>(i / 8)] &=
-                        static_cast<std::uint8_t>(~(1u << (i % 8)));
-                }
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                checking = recv;
             }
+            verify_partial(*recv);
         }
         TransferMeta meta{recv->tid, recv->name, recv->total, recv->chunk_size, recv->chunk_count,
                           to_hex(recv->root), recv->verified_bytes};
-        bool accept = !cb.on_offer || cb.on_offer(meta);
+        const bool accept = !stopping && !recv->cancelled && (!cb.on_offer || cb.on_offer(meta));
+        if (loaded) {
+            std::lock_guard<std::mutex> lock(mutex);
+            checking.reset();
+            if (stopping || recv->cancelled)
+                return;
+            if (accept)
+                receives[recv->tid] = recv;
+        }
         if (!accept) {
             Bytes payload;
             put_u64(payload, offer.tid);
@@ -806,8 +847,6 @@ struct TransferManager::Impl {
                     cb.on_error(recv->tid, "cannot pre-size part file");
                 return;
             }
-        }
-        {
             std::lock_guard<std::mutex> lock(mutex);
             receives[recv->tid] = recv;
         }
@@ -838,14 +877,22 @@ struct TransferManager::Impl {
             Sha256 hasher;
             std::ifstream part(recv->part_path, std::ios::binary);
             std::vector<char> buffer(1 << 20); // heap: writer stacks are small
+            Clock::time_point next;
+            std::uint64_t processed = 0;
+            report_check(*recv, false, 0, recv->total, next);
             while (part) {
                 if (stopping || recv->cancelled)
                     return;
                 part.read(buffer.data(), static_cast<std::streamsize>(buffer.size()));
                 const std::streamsize got = part.gcount();
-                if (got > 0)
+                if (got > 0) {
                     hasher.update(buffer.data(), static_cast<std::size_t>(got));
+                    processed += static_cast<std::uint64_t>(got);
+                    report_check(*recv, false, processed, recv->total, next);
+                }
             }
+            if (stopping || recv->cancelled)
+                return;
             full_sha = hasher.finish();
             const auto root = merkle_root(recv->chunk_hashes);
             const auto expected_tid = transfer_id(full_sha, recv->name);
@@ -1283,6 +1330,10 @@ struct TransferManager::Impl {
                 auto rit = receives.find(tid);
                 if (rit != receives.end())
                     recv = rit->second;
+                else if (checking && checking->tid == tid)
+                    recv = checking;
+                if (recv)
+                    recv->cancelled = true;
             }
             if (send) {
                 {
@@ -1293,7 +1344,6 @@ struct TransferManager::Impl {
                 report_send_error(send, "transfer cancelled");
             }
             if (recv) {
-                recv->cancelled = true;
                 {
                     std::lock_guard<std::mutex> lock(mutex);
                     receives.erase(tid);
@@ -1455,6 +1505,10 @@ void TransferManager::cancel(std::uint64_t transfer_id) {
         auto rit = impl_->receives.find(transfer_id);
         if (rit != impl_->receives.end())
             recv = rit->second;
+        else if (impl_->checking && impl_->checking->tid == transfer_id)
+            recv = impl_->checking;
+        if (recv)
+            recv->cancelled = true;
     }
     if (send) {
         {
@@ -1468,7 +1522,6 @@ void TransferManager::cancel(std::uint64_t transfer_id) {
         impl_->report_send_error(send, "cancelled");
     }
     if (recv) {
-        recv->cancelled = true;
         {
             std::lock_guard<std::mutex> lock(impl_->mutex);
             impl_->receives.erase(transfer_id);

@@ -40,6 +40,14 @@ typedef void (*np2p_on_pause_t)(void *user, uint64_t transfer_id, int paused);
 np2p_transfer_t *np2p_transfer_create_with_pause(np2p_engine_t *engine,
                                                  const np2p_transfer_config_t *config,
                                                  np2p_on_pause_t on_pause);
+// Local verification is distinct from delivery. resuming != 0 reports checking
+// previously saved chunks (before on_offer); 0 reports final verification.
+// Only on_complete means the file was verified and committed.
+typedef void (*np2p_on_verify_t)(void *user, uint64_t transfer_id, const char *name, int resuming,
+                                 uint64_t processed, uint64_t total);
+np2p_transfer_t *np2p_transfer_create_with_events(np2p_engine_t *engine,
+                                                  const np2p_transfer_config_t *config,
+                                                  np2p_on_pause_t on_pause, np2p_on_verify_t on_verify);
 // NULL on error (np2p_last_error() describes it). Only one transfer manager may
 // be attached to an engine at a time; a second attach fails with NULL.
 void np2p_transfer_destroy(np2p_transfer_t *transfer);
