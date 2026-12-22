@@ -2,6 +2,7 @@ add_executable(p2p_webrtc_probe probe.cpp)
 target_include_directories(p2p_webrtc_probe SYSTEM PRIVATE
     "${PROJECT_SOURCE_DIR}/build-deps/libdatachannel/deps/json/single_include")
 add_executable(p2p_webrtc_tests peer_tests.cpp)
+target_link_libraries(p2p_webrtc_tests PRIVATE juice)
 foreach(target p2p_webrtc_probe p2p_webrtc_tests)
     target_link_libraries(${target} PRIVATE p2p_webrtc)
     if(MSVC)

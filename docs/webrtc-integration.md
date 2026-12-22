@@ -91,6 +91,9 @@ node scripts/native-webrtc-e2e.mjs
 - 宿主串行调用创建、启动、提交远端描述和 ICE、关闭与销毁。事件可来自不同线程，借用的数据须在回调返回前消费或复制。不得在回调中关闭或销毁会话。所有句柄销毁后，进程退出时可调用 `np2p_rtc_cleanup`。
 - SDK 在本地 SDP 发布前暂存本地候选，也接受早于远端 SDP 到达的候选。Firefox 的空 ICE 候选标记采集结束。宿主给新协商创建新句柄并按代次过滤迟到信令。
 - 单条消息不超过协商上限和 64 KiB。`np2p_rtc_send` 返回 1 表示已接受，0 表示等待 `WRITABLE` 再试，-1 表示失败。libdatachannel 的内部排队同样属于已接受，重复发送会损坏文件。
+- `np2p_rtc_probe_stun` 用当前连接的 ICE UDP socket 向宿主指定的数字地址采样。只接受宿主配置的服务器。返回 0 表示尚未就绪，1 表示已入队，负值表示重复、超限或无效。单个 agent 最多追加 8 个目的地。`np2p_rtc_get_stats` 分别给出 IPv4 和 IPv6 的采样数与地址、端口变化情况，以及当前候选类型、RTT、ICE 检查和收发字节数。单次采样不能判定 NAT 类型。
+- `np2p_rtc_create_turn` 用于用户选择的独立中继发送会话。只接受一到两个 TURN/UDP 服务器，单独传递凭据，禁用普通 STUN 采样。libdatachannel 只公布 relay 候选，定制 libjuice 在 ICE 配对时也强制本地 relay。接收方使用普通连接且无需知道凭据。该接口不支持 TCP 或 TLS 地址。
+- [构建补丁](../src/webrtc/ice_hooks.cmake) 在固定版本的源码副本上安装私有 ICE 生命周期回调。探测与统计只在宿主线程调用，解绑等待当前查询完成，映射回调只记录同一地址族的比较结果。`webrtc_datachannel` 用两台本地 STUN 服务和一台带凭据的 TURN 服务验证实际流量。
 
 ### P2　文件与桌面桥
 

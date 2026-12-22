@@ -1,7 +1,10 @@
 #include "p2p/webrtc.hpp"
+#include <juice/juice_ext.h>
 #include <rtc/rtc.hpp>
 
+#include <array>
 #include <atomic>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 #include <utility>
@@ -11,12 +14,50 @@ namespace {
 constexpr std::size_t message_limit = 64 * 1024;
 constexpr std::size_t candidate_limit = 128;
 
-rtc::Configuration make_config(const WebRtcConfig &cfg) {
+struct Mapping {
+    std::array<char, 128> address{};
+    std::uint16_t port = 0;
+    std::uint32_t count = 0;
+    std::uint8_t profile = NP2P_RTC_UNOBSERVED;
+
+    void observe(const char *ip, std::uint16_t mapped) {
+        if (!count++) {
+            std::memcpy(address.data(), ip, std::strlen(ip) + 1);
+            port = mapped;
+            profile = NP2P_RTC_SINGLE;
+        } else if (std::strcmp(address.data(), ip) != 0) {
+            profile = NP2P_RTC_ADDRESS_CHANGED;
+        } else if (profile < NP2P_RTC_PORT_CHANGED) {
+            profile = static_cast<std::uint8_t>(port == mapped ? NP2P_RTC_STABLE : NP2P_RTC_PORT_CHANGED);
+        }
+    }
+};
+
+struct IceWatch {
+    std::mutex lifetime, samples;
+    juice_agent_t *agent = nullptr;
+    std::uint32_t probes = 0;
+    Mapping ipv4, ipv6;
+
+    // The agent lock is already held. Never take lifetime or call ICE here.
+    static void mapped(const char *, uint16_t, const char *ip, uint16_t port, void *user) {
+        auto &watch = *static_cast<IceWatch *>(user);
+        std::lock_guard<std::mutex> guard(watch.samples);
+        auto &family = std::strchr(ip, ':') ? watch.ipv6 : watch.ipv4;
+        family.observe(ip, port);
+    }
+};
+
+rtc::Configuration make_config(const WebRtcConfig &cfg, const std::shared_ptr<IceWatch> &watch) {
     if (cfg.label.empty() || cfg.label.size() > 255 || cfg.high_water < 2 * message_limit ||
         !cfg.port_begin || cfg.port_begin > cfg.port_end || cfg.stun_urls.size() > 16)
         throw std::invalid_argument("Invalid WebRTC channel configuration");
 
     rtc::Configuration config;
+    config.onJuiceAgent = [watch](juice_agent_t *agent) {
+        std::lock_guard<std::mutex> guard(watch->lifetime);
+        watch->agent = agent;
+    };
     config.maxMessageSize = message_limit;
     config.portRangeBegin = cfg.port_begin;
     config.portRangeEnd = cfg.port_end;
@@ -26,6 +67,26 @@ rtc::Configuration make_config(const WebRtcConfig &cfg) {
         if (url.compare(0, 5, "stun:") != 0)
             throw std::invalid_argument("Expected a STUN URL");
         config.iceServers.emplace_back(url);
+    }
+    if (!cfg.turn_only.empty()) {
+        if (!cfg.stun_urls.empty() || cfg.turn_only.size() > 2)
+            throw std::invalid_argument("Expected one or two TURN servers only");
+        config.iceTransportPolicy = rtc::TransportPolicy::Relay;
+        for (const auto &turn : cfg.turn_only) {
+            const auto query = turn.url.find('?');
+            if (turn.url.compare(0, 5, "turn:") != 0 || turn.url.size() > 512 ||
+                turn.url.find_first_of("@# \t\r\n/") != std::string::npos ||
+                (query != std::string::npos && turn.url.substr(query) != "?transport=udp") ||
+                turn.username.empty() || turn.credential.empty() ||
+                turn.username.size() > 512 || turn.credential.size() > 1024)
+                throw std::invalid_argument("Expected TURN UDP endpoint and credentials");
+            rtc::IceServer server(turn.url);
+            if (!server.port || server.relayType != rtc::IceServer::RelayType::TurnUdp)
+                throw std::invalid_argument("Invalid TURN UDP endpoint");
+            server.username = turn.username;
+            server.password = turn.credential;
+            config.iceServers.emplace_back(std::move(server));
+        }
     }
     return config;
 }
@@ -38,6 +99,7 @@ struct WebRtcPeer::Impl {
 
     WebRtcConfig config;
     Callback callback;
+    std::shared_ptr<IceWatch> watch = std::make_shared<IceWatch>();
     rtc::PeerConnection pc;
     Channel channel;
     std::atomic<bool> closing{false};
@@ -46,7 +108,7 @@ struct WebRtcPeer::Impl {
     std::vector<rtc::Candidate> local_pending, remote_pending;
 
     Impl(WebRtcConfig cfg, Callback cb)
-        : config(std::move(cfg)), callback(std::move(cb)), pc(make_config(config)) {
+        : config(std::move(cfg)), callback(std::move(cb)), pc(make_config(config, watch)) {
         if (!callback)
             throw std::invalid_argument("Missing WebRTC event handler");
     }
@@ -158,6 +220,62 @@ void WebRtcPeer::add_remote_candidate(const std::string &candidate, const std::s
         p.pc.addRemoteCandidate(std::move(parsed));
     else
         p.remote_pending.push_back(std::move(parsed));
+}
+
+int WebRtcPeer::probe_stun(const char *numeric_host, std::uint16_t port) {
+    const auto &p = *impl_;
+    if (!p.started || p.closing || !p.config.turn_only.empty())
+        return -1;
+    auto &watch = *p.watch;
+    std::lock_guard<std::mutex> guard(watch.lifetime);
+    if (!watch.agent)
+        return 0;
+    const int rc = p2p_juice_probe_stun(watch.agent, numeric_host, port, IceWatch::mapped, &watch);
+    if (rc == JUICE_ERR_NOT_AVAIL)
+        return 0;
+    if (rc != JUICE_ERR_SUCCESS)
+        return -1;
+    ++watch.probes;
+    return 1;
+}
+
+np2p_rtc_stats_v1 WebRtcPeer::stats() {
+    auto &pc = impl_->pc;
+    np2p_rtc_stats_v1 out{};
+    out.bytes_sent = pc.bytesSent();
+    out.bytes_received = pc.bytesReceived();
+    if (const auto rtt = pc.rtt())
+        out.rtt_ms = static_cast<std::uint32_t>(rtt->count());
+    rtc::Candidate local, remote;
+    if (pc.getSelectedCandidatePair(&local, &remote)) {
+        out.local_type = static_cast<std::uint8_t>(local.type());
+        out.remote_type = static_cast<std::uint8_t>(remote.type());
+        out.local_port = local.port().value_or(0);
+        out.remote_port = remote.port().value_or(0);
+        out.family = remote.family() == rtc::Candidate::Family::Ipv6 ? 6 :
+                     remote.family() == rtc::Candidate::Family::Ipv4 ? 4 : 0;
+    }
+    auto &watch = *impl_->watch;
+    std::lock_guard<std::mutex> guard(watch.lifetime);
+    p2p_juice_ice_diagnostics_t ice{};
+    if (watch.agent && p2p_juice_get_ice_diagnostics(watch.agent, &ice) == JUICE_ERR_SUCCESS) {
+        out.checks_sent = ice.check_send_attempts;
+        out.checks_failed = ice.check_send_errors;
+        out.unreachable = ice.network_unreachable_errors;
+        out.requests_received = ice.binding_requests_authenticated;
+        out.responses_received = ice.check_responses_authenticated;
+        out.pairs = ice.candidate_pairs;
+        out.pairs_failed = ice.failed_candidate_pairs;
+        if (!out.local_port)
+            out.local_port = ice.local_port;
+    }
+    out.probes_sent = watch.probes;
+    std::lock_guard<std::mutex> samples(watch.samples);
+    out.mappings_ipv4 = watch.ipv4.count;
+    out.mappings_ipv6 = watch.ipv6.count;
+    out.mapping_ipv4 = watch.ipv4.profile;
+    out.mapping_ipv6 = watch.ipv6.profile;
+    return out;
 }
 
 WebRtcSend WebRtcPeer::send(std::string_view bytes, bool binary) {

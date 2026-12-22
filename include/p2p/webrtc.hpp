@@ -1,4 +1,5 @@
 #pragma once
+#include "nativep2p/webrtc.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -10,6 +11,10 @@
 
 namespace p2p {
 
+struct WebRtcTurn {
+    std::string url, username, credential;
+};
+
 struct WebRtcConfig {
     bool offer = false;
     std::string label = "lumen-file";
@@ -18,6 +23,7 @@ struct WebRtcConfig {
     std::uint16_t port_begin = 1024;
     std::uint16_t port_end = 65535;
     std::size_t high_water = 2u * 1024 * 1024;
+    std::vector<WebRtcTurn> turn_only;
 };
 
 enum class WebRtcEvent { Offer = 1, Answer, Candidate, State, Text, Binary, Writable, Error };
@@ -40,6 +46,8 @@ class WebRtcPeer {
     void start();
     void set_remote_description(bool offer, const std::string &sdp);
     void add_remote_candidate(const std::string &candidate, const std::string &mid);
+    int probe_stun(const char *numeric_host, std::uint16_t port);
+    np2p_rtc_stats_v1 stats();
     // Retry only Blocked, after Writable. Accepted includes queued messages.
     WebRtcSend send(std::string_view bytes, bool binary);
     void close(); // waits for in-flight callbacks, safe to repeat

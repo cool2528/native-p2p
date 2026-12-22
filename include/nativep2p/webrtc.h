@@ -32,7 +32,39 @@ typedef struct {
     void *user;
 } np2p_rtc_config_v1;
 
+typedef struct {
+    const char *url; // turn:host:port or turn:host:port?transport=udp
+    const char *username;
+    const char *credential;
+} np2p_rtc_turn_v1;
+
+enum np2p_rtc_candidate_type {
+    NP2P_RTC_UNKNOWN = 0, NP2P_RTC_HOST, NP2P_RTC_SRFLX, NP2P_RTC_PRFLX, NP2P_RTC_RELAY
+};
+enum np2p_rtc_mapping {
+    NP2P_RTC_UNOBSERVED = 0, NP2P_RTC_SINGLE, NP2P_RTC_STABLE, NP2P_RTC_PORT_CHANGED,
+    NP2P_RTC_ADDRESS_CHANGED
+};
+
+// No credentials, SDP, addresses or payloads. Mapping samples compare only
+// replies from distinct UDP destinations on the same socket and IP family.
+typedef struct {
+    uint64_t bytes_sent, bytes_received;
+    uint64_t checks_sent, checks_failed, unreachable, requests_received, responses_received;
+    uint32_t pairs, pairs_failed, rtt_ms, probes_sent, mappings_ipv4, mappings_ipv6;
+    uint16_t local_port, remote_port;
+    uint8_t local_type, remote_type, family, mapping_ipv4, mapping_ipv6;
+} np2p_rtc_stats_v1;
+
 np2p_rtc_t *np2p_rtc_create(const np2p_rtc_config_v1 *config);
+// Dedicated relay-only sender. One or two TURN/UDP endpoints. No STUN URLs,
+// host candidates, or direct local pairs. Never silently switches to direct.
+np2p_rtc_t *np2p_rtc_create_turn(const np2p_rtc_config_v1 *config,
+                                 const np2p_rtc_turn_v1 *servers, size_t count);
+// On the host control thread. 1 queued, 0 not gathered yet, -1 invalid,
+// duplicate, over the eight-destination limit, closed or relay-only.
+int np2p_rtc_probe_stun(np2p_rtc_t *peer, const char *numeric_host, uint16_t port);
+int np2p_rtc_get_stats(np2p_rtc_t *peer, np2p_rtc_stats_v1 *stats);
 // Start/signaling return 0 on success, -1 on error. Candidates may precede SDP.
 int np2p_rtc_start(np2p_rtc_t *peer);
 int np2p_rtc_description(np2p_rtc_t *peer, int offer, const char *sdp);

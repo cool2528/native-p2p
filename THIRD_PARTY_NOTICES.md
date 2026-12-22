@@ -50,6 +50,7 @@ NativeP2P 自主实现 TLS 房间信令、同 socket STUN 采样扩展、受限�
 `NATIVEP2P_ENABLE_WEBRTC=ON` 的 SDK 和 `NATIVEP2P_BUILD_WEBRTC_PROBE=ON` 的测试使用 libdatachannel、usrsctp 和 plog，复用仓库内的 libjuice。仅测试对端需要 nlohmann/json。默认构建不下载这些组件。固定提交见 [依赖记录](third_party/UPSTREAM.md)。随二进制提供相关许可并保留获取对应源码的链接。
 
 - [libdatachannel](https://github.com/paullouisageneau/libdatachannel/blob/af4d275e6a61ba3da7ed83dec8d2edb63f51a2bc/LICENSE)（MPL-2.0）
+  构建时由 [ice_hooks.cmake](src/webrtc/ice_hooks.cmake) 在构建目录中的源码副本加入 ICE socket 生命周期通知和 TURN-only 策略。修改涉及 `include/rtc/configuration.hpp`、`src/impl/icetransport.hpp` 和 `src/impl/icetransport.cpp`，保留以上游 MPL-2.0 为准的文件头。对应源码由此脚本与上述固定版本生成。
 - [usrsctp](https://github.com/paullouisageneau/usrsctp/blob/6a768c4618ca2442cfda21064075f84ff94c1863/LICENSE.md)（BSD-3-Clause）
 - [plog](https://github.com/SergiusTheBest/plog/blob/94899e0b926ac1b0f4750bfbd495167b4a6ae9ef/LICENSE)（MIT）
 - [nlohmann/json](https://github.com/nlohmann/json/blob/55f93686c01528224f448c19128836e7df245f72/LICENSE.MIT)（MIT）

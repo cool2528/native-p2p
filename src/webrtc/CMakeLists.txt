@@ -18,14 +18,15 @@ set(NO_TESTS ON)
 # is not re-exported a third time. Only datachannel-static is built and linked.
 set(BUILD_SHARED_LIBS ON)
 set(BUILD_SHARED_DEPS_LIBS OFF)
-add_subdirectory("${rtc_source}" libdatachannel EXCLUDE_FROM_ALL)
+include(ice_hooks.cmake)
+add_subdirectory("${overlay}" libdatachannel EXCLUDE_FROM_ALL)
 
 add_library(p2p_webrtc STATIC webrtc.cpp webrtc_capi.cpp)
 target_compile_features(p2p_webrtc PUBLIC cxx_std_17)
 target_include_directories(p2p_webrtc PUBLIC
     "$<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>"
     "$<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>")
-target_link_libraries(p2p_webrtc PRIVATE "$<BUILD_INTERFACE:LibDataChannel::LibDataChannelStatic>")
+target_link_libraries(p2p_webrtc PRIVATE "$<BUILD_INTERFACE:LibDataChannel::LibDataChannelStatic>" "$<BUILD_INTERFACE:juice>")
 if(MSVC)
     target_compile_options(datachannel-static PRIVATE /utf-8)
     target_compile_options(p2p_webrtc PRIVATE /W4 /EHsc /permissive- /utf-8)
