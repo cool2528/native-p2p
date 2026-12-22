@@ -136,7 +136,7 @@ add_test(NAME strategy_crypto_protocol_ice COMMAND p2p_tests)
 set_tests_properties(strategy_crypto_protocol_ice PROPERTIES TIMEOUT 300)
 if(NOT IOS AND NOT ANDROID)
     install(TARGETS p2p_peer p2p_signal p2p_ice_server p2p_sdk_demo
-            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR} COMPONENT Runtime)
     # SDK install: static libraries + headers + CMake package config so
     # downstream projects can simply find_package(nativep2p) and link
     # nativep2p::p2p_capi (or the individual p2p::* components).
