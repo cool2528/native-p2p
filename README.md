@@ -30,6 +30,8 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 - `p2p_tests`：策略、认证加密、协议及本机 ICE 测试。
 - `p2p_prediction_fixture`：驱动主入口非空预测路径的本机测试对端。
 
+可选的 `p2p_webrtc` SDK 为桌面应用提供标准 WebRTC DataChannel，复用本仓库的 libjuice。`np2p_external_*` 允许应用通过自己的房间服务转交原生 QUIC 信令。两个通道可以按对端同时使用。常规构建保留原依赖，测试对端 `p2p_webrtc_probe` 不随安装包分发。详见 [WebRTC 接入与验证](docs/webrtc-integration.md)。
+
 ## Actions 自动构建
 
 工作流在推送到 `main`（及 `v*` tag）、`pull_request` 和手动 `workflow_dispatch` 时触发，桌面五平台 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[9 项无信令手动配对验证](scripts/test_manual_pair.py)，并在 job 内生成测试包做解包冒烟测试；另有 Android（双 ABI，构建 `libnativep2p.so` 并校验 JNI 导出）、iOS（arm64 核心库 + Swift 类型检查）与 Linux Sanitizer（ASan/UBSan）job。
@@ -224,4 +226,4 @@ python .\scripts\integration.py --bin .\build\bin --out .\reports\verified-run -
 - [预测入口测试设计](docs/prediction-fixture.md)
 - [libjuice 同 socket 与 relay-only 扩展](docs/libjuice-extension.md)
 
-CLI 示例程序采用单次会话；SDK 的 `Session` 提供 `restart()` 同房间重配对，但尚无 ICE restart、自动重登录、媒体处理、QUIC、KCP、SCTP 或通用可靠大文件协议。示例短消息只重试自身 Ping/Echo；SDK 的可靠 Stream 已实现分片/重传/背压，但尚无完整拥塞控制。PSK 模式（v1）没有前向保密（PFS）；X25519 模式（v2，`public-beta` 预置）提供前向保密。每个新会话须使用新随机 nonce，房间密钥须有足够随机性。
+CLI 示例程序采用单次会话。SDK 的 `Session` 提供 `restart()` 同房间重配对和 QUIC 数据面，`TransferManager` 提供可靠文件传输。可选的 `WebRtcPeer` 使用 SCTP 数据通道。尚未实现 ICE restart、自动重登录、音视频或 KCP。PSK 模式（v1）没有前向保密（PFS）；X25519 模式（v2，`public-beta` 预置）提供前向保密。每个新会话须使用新随机 nonce，房间密钥须有足够随机性。
