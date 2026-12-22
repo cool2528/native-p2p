@@ -8,6 +8,7 @@
 
 #include "p2p/session.hpp"
 #include "p2p/transfer.hpp"
+#include <openssl/crypto.h>
 #include <algorithm>
 #include <cstring>
 #include <memory>
@@ -44,6 +45,11 @@ struct np2p_transfer {
 
 struct np2p_prepared_file {
     std::shared_ptr<const p2p::PreparedFile> file;
+};
+
+struct np2p_identity {
+    p2p::Key seed = p2p::random_key();
+    ~np2p_identity() { OPENSSL_cleanse(seed.data(), seed.size()); }
 };
 
 extern "C" {
@@ -134,7 +140,23 @@ np2p_engine_t *np2p_engine_create(const np2p_config_t *config) {
     }
 }
 
+np2p_identity_t *np2p_identity_create(void) {
+    try {
+        return new np2p_identity;
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return nullptr;
+    }
+}
+
+void np2p_identity_destroy(np2p_identity_t *identity) { delete identity; }
+
 np2p_engine_t *np2p_external_create(const np2p_external_config_v1 *config) {
+    return np2p_external_create_with_identity(config, nullptr);
+}
+
+np2p_engine_t *np2p_external_create_with_identity(const np2p_external_config_v1 *config,
+                                                 const np2p_identity_t *identity) {
     try {
         if (!config || config->abi_version != NP2P_EXTERNAL_ABI_V1 || !config->room ||
             !config->send_signal || !config->confirm_pairing || config->stun_count > 16 ||
@@ -147,7 +169,7 @@ np2p_engine_t *np2p_external_create(const np2p_external_config_v1 *config) {
         cfg.sdk.identity_mode = p2p::IdentityMode::X25519Identity;
         cfg.sdk.transport_mode = p2p::TransportMode::ReliableStream;
         cfg.sdk.data_plane_mode = p2p::DataPlaneMode::QuicV1;
-        cfg.identity_seed = p2p::random_key();
+        cfg.identity_seed = identity ? identity->seed : p2p::random_key();
         if (config->bind_address)
             cfg.bind_address = config->bind_address;
         if (config->connect_timeout_seconds)

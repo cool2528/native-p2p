@@ -567,6 +567,10 @@ int run_session_tests() {
     }
 
     // The room only forwards opaque frames. Both hosts must see the same SAS.
+    std::unique_ptr<np2p_identity_t, decltype(&np2p_identity_destroy)> identity(
+        np2p_identity_create(), np2p_identity_destroy);
+    check(identity != nullptr, "in-memory identity");
+    Key retained{}, previous_peer{};
     for (int scenario = 0; scenario < 3; ++scenario) {
         struct Host {
             np2p_engine_t *remote = nullptr;
@@ -575,7 +579,7 @@ int run_session_tests() {
             bool accept = true;
             bool delivery_failed = false;
         } a, b;
-        auto create = [](Host &host, bool offer) {
+        auto create = [&](Host &host, bool offer) {
             np2p_external_config_v1 config{};
             config.abi_version = NP2P_EXTERNAL_ABI_V1;
             config.room = "external-identity-test";
@@ -594,7 +598,8 @@ int run_session_tests() {
             };
             config.on_error = [](void *user, int code) { static_cast<Host *>(user)->error = code; };
             return std::unique_ptr<np2p_engine_t, decltype(&np2p_engine_destroy)>(
-                np2p_external_create(&config), np2p_engine_destroy);
+                offer ? np2p_external_create_with_identity(&config, identity.get())
+                      : np2p_external_create(&config), np2p_engine_destroy);
         };
         auto offer = create(a, true), answer = create(b, false);
         check(offer && answer, "external create");
@@ -604,6 +609,10 @@ int run_session_tests() {
         Key ka{}, kb{};
         check(np2p_identity_public_key(offer.get(), ka.data()) &&
               np2p_identity_public_key(answer.get(), kb.data()), "external public key");
+        if (scenario == 0)
+            retained = ka;
+        check(ka == retained && kb != previous_peer && kb != ka, "external identity scope");
+        previous_peer = kb;
         if (scenario == 2)
             kb[0] ^= 1;
         check(np2p_external_start(offer.get(), kb.data()) == 0 &&
@@ -625,6 +634,8 @@ int run_session_tests() {
         } else {
             auto expected = scenario == 1 ? SessionError::PairingRejected : SessionError::AuthFailed;
             check(!connected && a.error == static_cast<int>(expected), "external authentication");
+            if (scenario == 2)
+                check(a.sas.empty(), "unverified key reached confirmation callback");
         }
     }
 
