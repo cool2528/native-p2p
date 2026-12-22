@@ -939,7 +939,11 @@ struct TransferManager::Impl {
     void run_sender(std::shared_ptr<SendTransfer> send) {
         {
             std::unique_lock<std::mutex> lock(send->mutex);
-            const bool ready = send->cv.wait_for(lock, std::chrono::seconds(30), [&] {
+            // The peer re-reads and hashes its partial file before sending the
+            // bitmap. Budget 32 MiB/s for that pass, capped at five minutes
+            // including the usual 30 s response timeout.
+            const auto verify_seconds = std::min<std::uint64_t>(270, send->file->total / (32u << 20));
+            const bool ready = send->cv.wait_for(lock, std::chrono::seconds(30 + verify_seconds), [&] {
                 return send->resume_received || send->done || send->failed || send->cancelled.load() ||
                        stopping.load();
             });
