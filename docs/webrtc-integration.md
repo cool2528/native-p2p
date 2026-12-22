@@ -1,6 +1,6 @@
 # NativeP2P 与 Lumen 的 WebRTC 互通改造
 
-本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。NativeP2P 0.4.0 是未发布的候选版。Windows x64 与 Ubuntu 24.04 x64 已完成本机验证，macOS、Safari 和外部网络仍需验证。原发布流程和默认开关保持不变。
+本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。NativeP2P 0.4.1 是未发布的候选版。Windows x64 与 Ubuntu 24.04 x64 已完成本机验证，macOS、Safari 和外部网络仍需验证。NativeP2P 的原发布流程和 CMake 默认开关保持不变。
 
 ## 决策与范围
 
@@ -125,8 +125,14 @@ WebRTC 续传先复核双方前缀 SHA-256，摘要不匹配会从零重传，�
 4. 多人发送可调用一次 `np2p_transfer_prepare`，再对相同分块大小的不同引擎调用 `np2p_transfer_send_prepared`。清单只读，底层发送线程持有共享引用。全部提交后即可调用 `np2p_prepared_file_destroy`。SDK 在准备后、复用前和发送分块时检查源文件状态，接收方仍会按各自的位图和摘要独立验证。
 5. 新接口 `np2p_transfer_create_with_pause` 和 `np2p_transfer_set_paused` 可按文件暂停、继续。已提交的块可继续落盘。当前通道保留，取消仍然可用。原接口不要求增加回调。
 6. 宿主可通过 `np2p_identity_create` 与 `np2p_external_create_with_identity` 在多个会话复用进程内身份，释放句柄用 `np2p_identity_destroy`。Lumen 仅记住本次运行中用户已核对且连接成功的公钥指纹。任一端重启后重新确认。撤销在下次连接生效。
-7. Node 和 Worker 仅转发已识别的 `nativeFiles: 1`。较小的成员 ID 发起协商。WebRTC 使用原有 `start/offer/answer/ice/reset`。原生升级使用 `native-file`、`v: 1` 和独立的 `session`，操作为 `request/open/signal/reject/close`。它与手动配对码分离。无版本声明的成员继续走 WebRTC。
+7. Node 和 Worker 仅转发已识别的 `nativeFiles: 1`。较小的成员 ID 发起协商。WebRTC 使用原有 `start/offer/answer/ice/reset`。原生升级使用 `native-file`、`v: 1` 和独立的 `session`，操作为 `request/open/signal/reject/close`。Lumen 还会给尚未收到传输请求的卡片发送可选的 `pending` 状态，说明排队、准备、暂停或终止。该提示不能确认送达或自动接受文件。它与手动配对码分离。无版本声明的成员继续走 WebRTC。
 8. 发送时记录收件人快照。所有连接就绪后只发布一张卡片。每位成员独立确认，重试只补发尚未成功的成员。原生通道在身份验证或文件传输开始后禁止静默降级。TURN、实时转发和暂存保留原手动入口。
+
+### 0.4.1　按块准备与本地校验进度
+
+- 新增的 `np2p_file_preparation_create(path, chunk_size)` 与引擎独立。每次调用 `np2p_file_preparation_step` 最多读取一个分块，写回已处理字节和文件总大小。返回 0 时可暂停或排队继续，返回 1 时取得独立的 `np2p_prepared_file_t`，返回 -1 时通过 `np2p_last_error()` 读取错误。每个准备句柄都要调用 `np2p_file_preparation_destroy` 释放，中途释放即取消。禁止并发操作同一准备句柄。传入 0 采用 SDK 默认分块大小。
+- Lumen 每个房间按需开启一条读取线程，按 1 MiB 分块轮流处理。源文件清单由全部 QUIC 接收人共享，网络会话线程仍可处理控制消息。准备时暂停只需停止调度下一块。原有同步入口继续可用。
+- `np2p_transfer_create_with_events` 追加可选的本地校验回调，旧 C 配置布局和创建函数保持兼容。接收端 `resuming=1` 时复核断点，早于 `on_offer`，总量是待复核的已存分块字节。损坏的块会重传。取 `0` 时表示最终整文件校验。此时进度达到 100% 仍须等待 `on_complete`，才能认定校验和落盘都成功。运行中可按传输 ID 取消。
 
 ## P4　已验证范围
 
@@ -140,6 +146,6 @@ WebRTC 续传先复核双方前缀 SHA-256，摘要不匹配会从零重传，�
 | 两个 Windows Tauri 进程与一个浏览器 | 双协议、各独立开关、全关闭以及旧版房间服务和旧网页均通过，核对实际保存的文件 |
 | 安装包 | Windows NSIS 与 Linux DEB 已本机构建并解包运行，内含原生组件和许可。两端与 Chrome 同房，三个发送方各发一份文件，两位接收方分别保存，共六次内容核对通过 |
 
-Windows x64 全量编译的 usrsctp 在 `sctp_usrreq.c` 有 C4319，在 `sctp_output.c` 的条件清理逻辑有 C4703，保留原警告和固定的上游源码。Windows 版 Playwright WebKit 27.2 未提供 `RTCPeerConnection`。真实 Safari、macOS 构建、跨运营商、公网 IPv6 及 UDP 受限网络尚缺实测。强制中继已在本机用临时 TURN/UDP 凭据分别验证 SDK 和 Lumen 的手动发送入口。试用包默认关闭两个引擎，常规发行包保持原路径。
+Windows x64 全量编译的 usrsctp 在 `sctp_usrreq.c` 有 C4319，在 `sctp_output.c` 的条件清理逻辑有 C4703，保留原警告和固定的上游源码。Windows 版 Playwright WebKit 27.2 未提供 `RTCPeerConnection`。真实 Safari、macOS 构建、跨运营商、公网 IPv6 及 UDP 受限网络尚缺实测。强制中继已在本机用临时 TURN/UDP 凭据分别验证 SDK 和 Lumen 的手动发送入口。Lumen 原生试用包首次启动使用自动选择，保留已有手动开关。常规发行包保持原路径。
 
 Lumen 仓库的 `docs/native-transport.md` 记录桌面打包、开关、性能测量和复测方式。跨网复测应按网络环境分别记录成功次数、协商时间、完整文件吞吐、CPU、内存峰值和中继比例。只保留阶段、错误类别和时长，不记录文件内容、凭据、完整 SDP 或安全码。
