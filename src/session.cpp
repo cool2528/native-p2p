@@ -154,6 +154,50 @@ struct Rendezvous {
     virtual std::optional<Bytes> recv_frame(int timeout_ms) = 0;
 };
 
+class ExternalRendezvous final : public Rendezvous {
+  public:
+    explicit ExternalRendezvous(const SessionConfig &config) : cfg(config) {}
+
+    void send_frame(const Bytes &frame) override { cfg.send_signal(frame); }
+
+    bool submit(const Bytes &frame) {
+        if (frame.empty() || frame.size() > 8192)
+            return false;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (stopped || frames.size() >= 256)
+            return false;
+        frames.push_back(frame);
+        ready.notify_one();
+        return true;
+    }
+
+    std::optional<Bytes> recv_frame(int timeout_ms) override {
+        std::unique_lock<std::mutex> lock(mutex);
+        if (timeout_ms > 0)
+            ready.wait_for(lock, std::chrono::milliseconds(timeout_ms),
+                           [&] { return stopped || !frames.empty(); });
+        if (frames.empty())
+            return std::nullopt;
+        auto frame = std::move(frames.front());
+        frames.pop_front();
+        return frame;
+    }
+
+    void reset(bool stop) {
+        std::lock_guard<std::mutex> lock(mutex);
+        stopped = stop;
+        frames.clear();
+        ready.notify_one();
+    }
+
+  private:
+    const SessionConfig &cfg;
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<Bytes> frames;
+    bool stopped = false;
+};
+
 class BrokerRendezvous final : public Rendezvous {
   public:
     BrokerRendezvous(const SessionConfig &cfg, const std::string &token,
@@ -571,6 +615,7 @@ std::string to_string(SessionError error) {
 
 struct Session::Impl {
     SessionConfig cfg;
+    std::shared_ptr<ExternalRendezvous> external;
     SessionCallbacks cb;
     std::mutex cb_mutex; // guards cb.on_stream_data / cb.on_stream_eof swaps
     std::thread worker;
@@ -645,6 +690,8 @@ struct Session::Impl {
 Session::Session(SessionConfig config, SessionCallbacks callbacks) : impl_(std::make_unique<Impl>()) {
     impl_->cfg = std::move(config);
     impl_->cb = std::move(callbacks);
+    if (impl_->cfg.sdk.signaling_mode == SignalingMode::External)
+        impl_->external = std::make_shared<ExternalRendezvous>(impl_->cfg);
     if (impl_->cfg.sdk.identity_mode == IdentityMode::X25519Identity) {
         impl_->identity = identity_from_seed(impl_->cfg.identity_seed);
         impl_->has_identity = true;
@@ -656,6 +703,17 @@ std::array<std::uint8_t, 32> Session::identity_public_key() const {
     return impl_->has_identity ? impl_->identity.public_key : std::array<std::uint8_t, 32>{};
 }
 
+void Session::start_with_peer(const Key &peer_public) {
+    if (!impl_->has_identity || impl_->started.load())
+        throw std::logic_error("Expected an unstarted identity session");
+    impl_->cfg.peer_identity_public = peer_public;
+    start();
+}
+
+bool Session::submit_signal(const Bytes &frame) {
+    return impl_->external && impl_->external->submit(frame);
+}
+
 void Session::start() {
     if (impl_->started.exchange(true))
         throw std::runtime_error("Session already started");
@@ -663,6 +721,8 @@ void Session::start() {
     try {
         validate_sdk_config(cfg.sdk);
         ensure_sdk_engine_supported(cfg.sdk);
+        if (impl_->external && !cfg.send_signal)
+            throw std::invalid_argument("External signaling requires send_signal");
         if (cfg.sdk.signaling_mode == SignalingMode::ManualCode)
             throw std::invalid_argument("Session does not support ManualCode rendezvous; use "
                                         "NetworkBroker/LanDiscovery or p2p_peer --manual");
@@ -686,6 +746,8 @@ void Session::start() {
 
 void Session::stop() {
     impl_->stopping = true;
+    if (impl_->external)
+        impl_->external->reset(true);
     {
         std::lock_guard<std::mutex> lock(impl_->mutex);
         if (impl_->active_inbox)
@@ -705,6 +767,8 @@ void Session::restart() {
     if (impl_->worker.joinable() && impl_->worker.get_id() == std::this_thread::get_id())
         throw std::runtime_error("restart() must not be called from inside a callback");
     stop();
+    if (impl_->external)
+        impl_->external->reset(false);
     impl_->stopping = false;
     impl_->is_connected = false;
     impl_->relay_bytes_ = 0;
@@ -819,14 +883,16 @@ void Session::Impl::run() {
         socket_runtime();
 
         // --- rendezvous ---
-        std::unique_ptr<Rendezvous> channel;
+        std::shared_ptr<Rendezvous> channel;
         try {
-            if (cfg.sdk.signaling_mode == SignalingMode::LanDiscovery) {
+            if (external) {
+                channel = external;
+            } else if (cfg.sdk.signaling_mode == SignalingMode::LanDiscovery) {
                 channel = make_lan_rendezvous(cfg, &stopping);
             } else {
                 const std::string token = cfg.signal_token_provider ? cfg.signal_token_provider()
                                                                     : cfg.signal_token;
-                channel = std::make_unique<BrokerRendezvous>(cfg, token, &stopping);
+                channel = std::make_shared<BrokerRendezvous>(cfg, token, &stopping);
             }
         } catch (const SessionFailure &) {
             throw;
@@ -1083,17 +1149,22 @@ void Session::Impl::run() {
         bool relay_active = false;
         bool ice_dead = false;
         bool announced_connected = false;
+        const bool require_quic = cfg.sdk.data_plane_mode == DataPlaneMode::QuicV1;
         auto mark_connected = [&]() {
-            is_connected = true;
+            // An ICE pair alone cannot carry a required QUIC stream. Wait for
+            // the authenticated data plane before allowing the host to announce a file.
+            if (announced_connected || (require_quic && !(quic && quic->connected())))
+                return;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 diag_.connected = true;
+                if (require_quic)
+                    diag_.data_plane = "quic-v1";
             }
-            if (!announced_connected) {
-                announced_connected = true;
-                if (cb.on_state)
-                    cb.on_state("connected");
-            }
+            announced_connected = true;
+            is_connected = true;
+            if (cb.on_state)
+                cb.on_state("connected");
         };
 
         std::function<void(const Bytes &)> transmit_plain = [&](const Bytes &plain) {
@@ -1550,7 +1621,7 @@ void Session::Impl::run() {
                 quic_started = false;
                 quic_decided = true; // fall back to legacy for unsent streams
             }
-            if (!ever_connected && now >= connect_deadline)
+            if (!announced_connected && now >= connect_deadline)
                 throw SessionFailure(SessionError::ConnectTimeout, "Session connect deadline elapsed");
 
             // Relay heartbeat keeps the broker's idle timeout at bay.
@@ -1568,7 +1639,7 @@ void Session::Impl::run() {
                 std::lock_guard<std::mutex> lock(mutex);
                 diag_.ice_state = juice_state_to_string(juice_get_state(agent.get()));
                 diag_.rtt_ema_ms = has_rtt ? rtt_ema_ms : 0;
-                diag_.data_plane = (quic && quic->connected()) ? "quic-v1" : "legacy-v1";
+                diag_.data_plane = (quic && quic->connected()) ? "quic-v1" : (require_quic ? "" : "legacy-v1");
                 if (quic && quic->connected()) {
                     const auto qs = quic->stats();
                     diag_.cwnd_bytes = qs.cwnd_bytes;

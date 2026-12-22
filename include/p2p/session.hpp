@@ -95,6 +95,10 @@ struct SessionConfig {
     // Deterministic loss injection for stream retransmission tests (0 = off).
     int test_drop_percent = 0;
     std::uint32_t test_drop_seed = 1;
+
+    // SignalingMode::External: forward each opaque frame, in order, over the
+    // host's room connection. Scope submissions to this session generation.
+    std::function<void(const Bytes &)> send_signal;
 };
 
 struct SessionCallbacks {
@@ -120,6 +124,10 @@ class Session {
     Session &operator=(const Session &) = delete;
 
     void start(); // spawns the worker; throws on invalid config
+    // Set the expected identity after exchanging public keys, before start.
+    // In-band keys require out-of-band confirmation of the SAS on both ends.
+    void start_with_peer(const Key &peer_public);
+    bool submit_signal(const Bytes &frame); // external signaling only
     // Tear down the current transport and re-pair on the same rendezvous
     // (fresh ICE credentials and session nonces). Queued-but-unsent
     // datagrams/app stream writes survive; in-flight stream state does not

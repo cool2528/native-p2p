@@ -1,4 +1,5 @@
 #include "nativep2p/nativep2p.h"
+#include "nativep2p/external.h"
 #include "nativep2p/transfer.h"
 
 #ifndef NATIVEP2P_CAPI_VERSION
@@ -32,7 +33,8 @@ struct np2p_engine {
     // Declared after session so it is destroyed first (it references it).
     std::unique_ptr<p2p::TransferManager> transfer;
     np2p_transfer *transfer_handle = nullptr; // non-owning backlink to detach on engine destroy
-    np2p_config_t cfg; // shallow copy of function pointers + user (strings owned by SessionConfig)
+    bool named_transfer_ids = false;
+    np2p_config_t cfg{}; // shallow copy of function pointers + user (strings owned by SessionConfig)
 };
 
 struct np2p_transfer {
@@ -125,6 +127,77 @@ np2p_engine_t *np2p_engine_create(const np2p_config_t *config) {
     } catch (const std::exception &e) {
         fail_with(e.what());
         return nullptr;
+    }
+}
+
+np2p_engine_t *np2p_external_create(const np2p_external_config_v1 *config) {
+    try {
+        if (!config || config->abi_version != NP2P_EXTERNAL_ABI_V1 || !config->room ||
+            !config->send_signal || !config->confirm_pairing || config->stun_count > 16 ||
+            (config->stun_count && !config->stun_servers))
+            throw std::invalid_argument("Invalid external signaling configuration");
+        p2p::SessionConfig cfg;
+        cfg.room = config->room;
+        cfg.offer = config->offer != 0;
+        cfg.sdk.signaling_mode = p2p::SignalingMode::External;
+        cfg.sdk.identity_mode = p2p::IdentityMode::X25519Identity;
+        cfg.sdk.transport_mode = p2p::TransportMode::ReliableStream;
+        cfg.sdk.data_plane_mode = p2p::DataPlaneMode::QuicV1;
+        cfg.identity_seed = p2p::random_key();
+        if (config->bind_address)
+            cfg.bind_address = config->bind_address;
+        if (config->connect_timeout_seconds)
+            cfg.connect_timeout_seconds = config->connect_timeout_seconds;
+        for (size_t i = 0; i < config->stun_count; ++i) {
+            if (!config->stun_servers[i])
+                throw std::invalid_argument("Missing STUN server");
+            cfg.sdk.stun_pool.push_back(p2p::endpoint(config->stun_servers[i]));
+        }
+        void *user = config->user;
+        cfg.send_signal = [user, send = config->send_signal](const p2p::Bytes &frame) {
+            send(user, frame.data(), frame.size());
+        };
+        cfg.pairing_confirm = [user, confirm = config->confirm_pairing](const std::string &sas) {
+            return confirm(user, sas.c_str()) != 0;
+        };
+        p2p::SessionCallbacks cb;
+        if (config->on_state)
+            cb.on_state = [user, state = config->on_state](const std::string &s) { state(user, s.c_str()); };
+        if (config->on_error)
+            cb.on_error_code = [user, error = config->on_error](p2p::SessionError code, const std::string &) {
+                error(user, static_cast<int>(code));
+            };
+        auto engine = std::make_unique<np2p_engine>();
+        engine->named_transfer_ids = config->named_transfer_ids != 0;
+        engine->session = std::make_unique<p2p::Session>(std::move(cfg), std::move(cb));
+        return engine.release();
+    } catch (const std::exception &e) {
+        fail_with(e.what());
+        return nullptr;
+    }
+}
+
+int np2p_external_start(np2p_engine_t *engine, const uint8_t peer_public[32]) {
+    if (!engine || !peer_public || engine->session->sdk_config().signaling_mode != p2p::SignalingMode::External)
+        return fail_with("Expected an external engine and peer public key");
+    try {
+        p2p::Key key;
+        std::copy_n(peer_public, key.size(), key.begin());
+        engine->session->start_with_peer(key);
+        return 0;
+    } catch (const std::exception &e) {
+        return fail_with(e.what());
+    }
+}
+
+int np2p_external_submit(np2p_engine_t *engine, const uint8_t *frame, size_t size) {
+    if (!engine || !frame || !size || size > 8192)
+        return fail_with("Invalid signaling frame");
+    try {
+        return engine->session->submit_signal(p2p::Bytes(frame, frame + size)) ? 0 :
+               fail_with("External signaling queue closed or full");
+    } catch (const std::exception &e) {
+        return fail_with(e.what());
     }
 }
 
@@ -258,6 +331,7 @@ np2p_transfer_t *np2p_transfer_create(np2p_engine_t *engine, const np2p_transfer
             transfer->cfg = *config;
         const np2p_transfer_config_t *tcfg = &transfer->cfg;
         p2p::TransferConfig cfg;
+        cfg.named_transfer_ids = engine->named_transfer_ids;
         if (tcfg->save_dir)
             cfg.save_dir = tcfg->save_dir;
         if (tcfg->chunk_size)

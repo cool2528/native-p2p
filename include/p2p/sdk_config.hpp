@@ -31,7 +31,7 @@ enum class TransportMode { Datagram, ReliableStream };
 // legacy SessionCipher stream otherwise; QuicV1 requires QUIC support.
 enum class DataPlaneMode { Auto, LegacyV1, QuicV1 };
 enum class QuicCcAlgo { Bbr, Cubic, Reno };
-enum class SignalingMode { NetworkBroker, ManualCode, LanDiscovery };
+enum class SignalingMode { NetworkBroker, ManualCode, LanDiscovery, External };
 enum class IdentityMode { PskShared, X25519Identity };
 enum class SdkPreset {
     FreeDirect,
