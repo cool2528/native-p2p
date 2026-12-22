@@ -41,4 +41,12 @@ python .\scripts\package.py --runtime --openssl-license "[OpenSSL许可证文件
 
 输出位于 `dist/`。包内清单记录 Git 提交号、文件长度和 SHA-256；源码包仅包含 Git 跟踪文件。打包工具遇到同名产物会停止，以保留已有版本。
 
+生成可供下游 CMake 或 Lumen 使用的静态桌面 SDK 时，先按[双协议构建说明](docs/webrtc-integration.md)配置 `build-desktop`，再执行以下命令。安装目录采用默认的 `lib`，Windows 选择 x64、动态 CRT 和静态 OpenSSL。
+
+```powershell
+python scripts/package.py --sdk --output "dist/desktop-$(git rev-parse --short HEAD)"
+```
+
+`--build-dir` 可指定构建目录。`--openssl-root` 默认取 `OPENSSL_ROOT_DIR`。如安装前缀不含许可证，传入 `--openssl-license`。脚本在新目录解压 SDK，编译并执行 `examples/desktop_sdk`，成功后写入 `SHA256.txt`。手动工作流 [desktop-sdk.yml](.github/workflows/desktop-sdk.yml) 保留产物七天，无发布权限。
+
 远程地址按部署需要自行配置；本地构建、测试和打包不依赖远程仓库。

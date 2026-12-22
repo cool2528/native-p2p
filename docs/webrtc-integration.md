@@ -1,6 +1,6 @@
 # NativeP2P 与 Lumen 的 WebRTC 互通改造
 
-基线为 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）。P0–P3 已接入可选桌面构建。P4 已完成本机验证和两平台打包，macOS、Safari 和外部网络仍需验证。原发布流程和默认开关保持不变。
+本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。NativeP2P 0.4.0 是未发布的候选版。Windows x64 与 Ubuntu 24.04 x64 已完成本机验证，macOS、Safari 和外部网络仍需验证。原发布流程和默认开关保持不变。
 
 ## 决策与范围
 
@@ -47,10 +47,24 @@ cmake --install build-desktop --config Release --prefix build-desktop/sdk
 - CMake 下游使用 `find_package(nativep2p CONFIG REQUIRED)`，链接 `nativep2p::p2p_webrtc` 或 `nativep2p::p2p_capi`。后者包括外部信令、会话和文件传输。`p2p_desktop_sdk` 聚合两个静态目标，生成的 `nativep2p-Release.txt` 供 Lumen 的 Cargo 构建脚本读取，路径仅在当前构建机有效。
 - 配套 Lumen 仓库中的 `scripts/prepare-native-transport.py --test --bundle` 会调用这里的准备和构建脚本，组装原生库和许可，并生成独立桌面试用包。使用包含此接口的源码提交，已发布的 v0.3.2 命令行程序不能提供这些接口。
 
+### 可迁移的 SDK
+
+在干净的提交上运行 `python scripts/package.py --sdk --output dist/preview`。输出包括源码包、对应平台的 SDK ZIP 和 `SHA256.txt`。SDK 的 `DELIVERY.json` 在 `sdk` 下记录版本、平台、按顺序排列的相对静态库路径和 `p2p_peer` 路径。`git_revision` 关联到同批次源码。分发时保留对应源码、`native-notices` 和 `share/sources/libdatachannel`。
+
+解压至 `$sdk` 后可独立编译下游示例。`OPENSSL_ROOT_DIR` 和 `CMAKE_PREFIX_PATH` 都指向解压目录。
+
+```powershell
+cmake -S "$sdk/examples/desktop_sdk" -B build-consumer -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$sdk" "-DOPENSSL_ROOT_DIR=$sdk" -DOPENSSL_USE_STATIC_LIBS=ON
+cmake --build build-consumer --config Release
+ctest --test-dir build-consumer -C Release --output-on-failure
+```
+
+Lumen 也支持传入 `--sdk <zip> --sdk-sha256 <可信摘要>`。构建脚本会核对平台、版本和所用文件，在本机生成链接清单。预编译方式无需重新拉取 NativeP2P 或构建 OpenSSL。
+
 ## P0 的边界
 
 - [测试目标](../tests/webrtc/CMakeLists.txt) 默认关闭。只在运行准备脚本时拉取固定版本。常规构建不下载新依赖，探针不进入 SDK 或安装包。
-- `USE_SYSTEM_JUICE=ON` 复用父项目的 `LibJuice::LibJuice`。定制的 `juice_config_t` 增加了 `udp_buffer_bytes`，头文件和静态库必须来自同一构建。libdatachannel 内部仍拥有自己的 agent，现有同 socket 采样、强制中继、诊断不会自动应用到它。
+- `USE_SYSTEM_JUICE=ON` 复用父项目的 `LibJuice::LibJuice`。定制的 `juice_config_t` 增加了 `udp_buffer_bytes`，头文件和静态库必须来自同一构建。libdatachannel 持有自己的 agent。P1 的生命周期回调将其接入同 socket 采样、强制中继和诊断。
 - [测试对端](../tests/webrtc/probe.cpp) 默认绑定 IPv4 回环，在本机回送单个文件，单文件上限 2 MiB，内容保存在内存中，不接收远端文件路径。子进程标准输入输出承载 SDP、ICE 与状态，文件内容只经过真实的 DataChannel。驱动不把临时凭据或 SDP 记录到日志。
 - Lumen 的 `scripts/native-webrtc-e2e.mjs` 启动本地 Node 房间、驱动真实网页，并代测试对端转交信令和文件卡片元数据。仅在测试中清空浏览器的公网 STUN 配置。Firefox 可能不提供回环候选，因此它的用例向探针传入 `--local-interfaces`，允许采集本机网卡地址。测试覆盖本机互操作，不能据此推断跨网直连率或生产吞吐量。
 
@@ -99,7 +113,9 @@ node scripts/native-webrtc-e2e.mjs
 
 Lumen 在 Tauri 主进程的 Rust 传输模块中调用两个 C ABI。系统选择器和拖放给网页返回文件令牌、名称和大小。只有 HTML 文件对象时先分块暂存一次，多位接收方共享同一来源。接收方完成后凭令牌另存，临时路径不出主进程。
 
-`lumen-file` 依次使用 `meta → ready → binary / ack → done → complete`。直连分块 16 KiB，确认窗口 1 MiB，尾块立即确认。文件 ID 和尝试 ID 分开，发送方在收到 `complete` 后才报告完成。浏览器接收上限为 200 MiB，桌面端流式落盘。WebRTC 续传使用连续偏移。QUIC 通过 `TransferManager` 校验分块、Merkle 根和完整文件，恢复时复验位图记录。两个协议的半成品按房间、对端和协议隔离，退出房间即清理未完成内容。
+`lumen-file` 依次使用 `meta → ready → binary / ack → done → complete`。直连分块 16 KiB，新版双方协商每 256 KiB 累计确认和 512 KiB 至 4 MiB 的动态窗口。旧端沿用 1 MiB 的确认间隔，尾块立即确认。文件 ID 和尝试 ID 分开，发送方在收到 `complete` 后才报告完成。浏览器接收上限为 200 MiB，桌面端流式落盘。
+
+WebRTC 续传先复核双方前缀 SHA-256，摘要不匹配会从零重传，末尾复核完整摘要。QUIC 通过 `TransferManager` 校验分块、Merkle 根和完整文件，恢复时复验位图记录。发送方等位图的时间按文件大小增加，每 32 MiB 追加一秒，总计 30 至 300 秒，取消和关闭仍可立即唤醒等待线程。两个协议的半成品按房间、对端和协议隔离，退出房间即清理未完成内容。
 
 ### P3　原生 QUIC 与房间协商
 
@@ -107,20 +123,23 @@ Lumen 在 Tauri 主进程的 Rust 传输模块中调用两个 C ABI。系统选�
 2. 外部引擎使用现有身份认证和强制 `QuicV1`。每次新配对都要通过独立渠道核对六位安全码，两端确认后才允许文件传输。停止引擎前应唤醒等待确认的回调。QUIC 握手成功后才发出 `connected`。拒绝、身份不匹配或认证期间断开都会终止本次发送。
 3. [文件 C ABI](../include/nativep2p/transfer.h) 的 `np2p_transfer_send_file_as` 接受 UTF-8 本地路径、单个网络文件名和可选的哈希阶段取消回调。Lumen 传入 12 位文件 ID，原始名称留在房间卡片中。双方启用 `named_transfer_ids` 后，传输标识同时绑定内容和网络文件名，双向发送同一内容时不会混用确认。默认配置保留原内容标识。
 4. 多人发送可调用一次 `np2p_transfer_prepare`，再对相同分块大小的不同引擎调用 `np2p_transfer_send_prepared`。清单只读，底层发送线程持有共享引用。全部提交后即可调用 `np2p_prepared_file_destroy`。SDK 在准备后、复用前和发送分块时检查源文件状态，接收方仍会按各自的位图和摘要独立验证。
-4. Node 和 Worker 仅转发已识别的 `nativeFiles: 1`。较小的成员 ID 发起协商。WebRTC 使用原有 `start/offer/answer/ice/reset`。原生升级使用 `native-file`、`v: 1` 和独立的 `session`，操作为 `request/open/signal/reject/close`。它与手动配对码分离。无版本声明的成员继续走 WebRTC。
-5. 发送时记录收件人快照。所有连接就绪后只发布一张卡片。每位成员独立确认，重试只补发尚未成功的成员。原生通道在身份验证或文件传输开始后禁止静默降级。TURN、实时转发和暂存保留原手动入口。
+5. 新接口 `np2p_transfer_create_with_pause` 和 `np2p_transfer_set_paused` 可按文件暂停、继续。已提交的块可继续落盘。当前通道保留，取消仍然可用。原接口不要求增加回调。
+6. 宿主可通过 `np2p_identity_create` 与 `np2p_external_create_with_identity` 在多个会话复用进程内身份，释放句柄用 `np2p_identity_destroy`。Lumen 仅记住本次运行中用户已核对且连接成功的公钥指纹。任一端重启后重新确认。撤销在下次连接生效。
+7. Node 和 Worker 仅转发已识别的 `nativeFiles: 1`。较小的成员 ID 发起协商。WebRTC 使用原有 `start/offer/answer/ice/reset`。原生升级使用 `native-file`、`v: 1` 和独立的 `session`，操作为 `request/open/signal/reject/close`。它与手动配对码分离。无版本声明的成员继续走 WebRTC。
+8. 发送时记录收件人快照。所有连接就绪后只发布一张卡片。每位成员独立确认，重试只补发尚未成功的成员。原生通道在身份验证或文件传输开始后禁止静默降级。TURN、实时转发和暂存保留原手动入口。
 
 ## P4　已验证范围
 
 | 环境 | 结果 |
 |---|---|
 | Windows x64 默认 SDK | CTest 1/1，双进程集成 11/11，STUN 探测 7/7，手动配对 9/9 |
-| Windows x64、Ubuntu 24.04 x64（WSL2）可选 SDK | 两侧 CTest 各 2/2。真实文件测试覆盖空文件、双向同内容、8 MiB + 193 字节断线续传、接收取消和文件令牌 |
+| Windows x64、Ubuntu 24.04 x64（WSL2）可选 SDK | 两侧分别通过 CTest 2/2、双进程集成 11/11、STUN 7/7、手动配对 9/9。解压后的 CMake 消费方和 Lumen Rust 宿主均通过 |
+| 大文件与断点 | 两平台、两协议各完成 1 GiB 和 10 GiB 传输并复核 SHA-256。Windows 10 GiB QUIC 在 8000 MiB 处断线，复验耗时 46.672 秒，恢复偏移 8,388,608,000 字节，补发后摘要一致 |
 | Windows 浏览器 | Chrome 159、Edge 159、Firefox 159 各通过三组双向互传。测试包含空文件、整窗口和尾块 |
 | Windows 到 WSL2 私有虚拟网卡、Windows IPv6 回环 | 两种协议均完成双向同时发送，每个方向 8 MiB + 123 字节，接收字节一致 |
 | 两个 Windows Tauri 进程与一个浏览器 | 双协议、各独立开关、全关闭以及旧版房间服务和旧网页均通过，核对实际保存的文件 |
 | 安装包 | Windows NSIS 与 Linux DEB 已本机构建并解包运行，内含原生组件和许可。两端与 Chrome 同房，三个发送方各发一份文件，两位接收方分别保存，共六次内容核对通过 |
 
-Windows x64 全量编译的 usrsctp 在 `sctp_usrreq.c` 有 C4319，在 `sctp_output.c` 的条件清理逻辑有 C4703，保留原警告和固定的上游源码。Windows 版 Playwright WebKit 27.2 未提供 `RTCPeerConnection`。真实 Safari、macOS 构建、跨运营商、公网 IPv6 及 UDP 受限网络尚缺实测。原有强制 TURN 集成测试只覆盖既有中继路径。试用包默认关闭两个引擎，常规发行包保持原路径。
+Windows x64 全量编译的 usrsctp 在 `sctp_usrreq.c` 有 C4319，在 `sctp_output.c` 的条件清理逻辑有 C4703，保留原警告和固定的上游源码。Windows 版 Playwright WebKit 27.2 未提供 `RTCPeerConnection`。真实 Safari、macOS 构建、跨运营商、公网 IPv6 及 UDP 受限网络尚缺实测。强制中继已在本机用临时 TURN/UDP 凭据分别验证 SDK 和 Lumen 的手动发送入口。试用包默认关闭两个引擎，常规发行包保持原路径。
 
 Lumen 仓库的 `docs/native-transport.md` 记录桌面打包、开关、性能测量和复测方式。跨网复测应按网络环境分别记录成功次数、协商时间、完整文件吞吐、CPU、内存峰值和中继比例。只保留阶段、错误类别和时长，不记录文件内容、凭据、完整 SDP 或安全码。
