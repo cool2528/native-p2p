@@ -1,0 +1,71 @@
+name: NativeP2P 桌面 SDK 试用包
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sdk:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: windows-2022, platform: windows-x64 }
+          - { runner: ubuntu-24.04, platform: linux-x64 }
+          - { runner: macos-15, platform: macos-arm64 }
+          - { runner: macos-15-intel, platform: macos-x64 }
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: '3.12'
+      - name: 准备静态 OpenSSL
+        if: runner.os != 'Windows'
+        run: python scripts/ci_build.py dependencies --platform '${{ matrix.platform }}'
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: runner.os == 'Windows'
+        with:
+          repository: microsoft/vcpkg
+          ref: 127402f1c75bb3d5ff6bce04b285faa4930a5aca
+          path: build-deps/vcpkg
+          persist-credentials: false
+      - name: 准备使用动态 CRT 的静态 OpenSSL
+        if: runner.os == 'Windows'
+        working-directory: build-deps/vcpkg
+        run: |
+          $env:VCPKG_ROOT = $PWD.Path
+          .\bootstrap-vcpkg.bat -disableMetrics
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          .\vcpkg.exe install openssl:x64-windows-static-md
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "OPENSSL_ROOT_DIR=$PWD\installed\x64-windows-static-md" >> $env:GITHUB_ENV
+          "OPENSSL_CLI=$env:ProgramFiles\Git\usr\bin\openssl.exe" >> $env:GITHUB_ENV
+      - name: 准备固定版本的 WebRTC 依赖
+        run: python scripts/prepare_webrtc.py
+      - name: 配置双协议 SDK
+        run: |
+          $extra = @()
+          if ($IsWindows) { $extra = @('-G', 'Visual Studio 17 2022', '-A', 'x64', '-DOPENSSL_MSVC_STATIC_RT=OFF') }
+          if ($IsMacOS) { $extra = @('-DCMAKE_OSX_DEPLOYMENT_TARGET=12.0') }
+          cmake -S . -B build-desktop -DCMAKE_BUILD_TYPE=Release "-DOPENSSL_ROOT_DIR=$env:OPENSSL_ROOT_DIR" -DOPENSSL_USE_STATIC_LIBS=ON -DNATIVEP2P_ENABLE_WEBRTC=ON -DNATIVEP2P_BUILD_WEBRTC_PROBE=ON @extra
+      - run: cmake --build build-desktop --config Release --parallel 4
+      - run: python scripts/ci_build.py test --platform '${{ matrix.platform }}' --build-dir build-desktop
+      - name: 打包并在独立目录验证 CMake 消费方
+        run: python scripts/package.py --sdk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: native-p2p-sdk-${{ matrix.platform }}
+          path: |
+            dist/*.zip
+            dist/SHA256.txt
+          if-no-files-found: error
+          retention-days: 7
