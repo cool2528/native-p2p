@@ -3,7 +3,7 @@
 #include "nativep2p/transfer.h"
 
 #ifndef NATIVEP2P_CAPI_VERSION
-#define NATIVEP2P_CAPI_VERSION "0.4.1"
+#define NATIVEP2P_CAPI_VERSION "0.4.2"
 #endif
 
 #include "p2p/session.hpp"

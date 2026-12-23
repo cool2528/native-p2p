@@ -1,6 +1,6 @@
 # NativeP2P 与 Lumen 的 WebRTC 互通改造
 
-本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。[NativeP2P v0.4.1](https://github.com/cool2528/native-p2p/releases/tag/v0.4.1) 提供 Windows x64、macOS arm64、macOS x64 和 Linux x64 的桌面 SDK。NativeP2P 的 CMake 默认开关保持不变。
+本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。[NativeP2P v0.4.2](https://github.com/cool2528/native-p2p/releases/tag/v0.4.2) 提供 Windows x64、macOS arm64、macOS x64 和 Linux x64 的桌面 SDK。NativeP2P 的 CMake 默认开关保持不变。
 
 ## 决策与范围
 
@@ -133,6 +133,10 @@ WebRTC 续传先复核双方前缀 SHA-256，摘要不匹配会从零重传，�
 - 新增的 `np2p_file_preparation_create(path, chunk_size)` 与引擎独立。每次调用 `np2p_file_preparation_step` 最多读取一个分块，写回已处理字节和文件总大小。返回 0 时可暂停或排队继续，返回 1 时取得独立的 `np2p_prepared_file_t`，返回 -1 时通过 `np2p_last_error()` 读取错误。每个准备句柄都要调用 `np2p_file_preparation_destroy` 释放，中途释放即取消。禁止并发操作同一准备句柄。传入 0 采用 SDK 默认分块大小。
 - Lumen 每个房间按需开启一条读取线程，按 1 MiB 分块轮流处理。源文件清单由全部 QUIC 接收人共享，网络会话线程仍可处理控制消息。准备时暂停只需停止调度下一块。原有同步入口继续可用。
 - `np2p_transfer_create_with_events` 追加可选的本地校验回调，旧 C 配置布局和创建函数保持兼容。接收端 `resuming=1` 时复核断点，早于 `on_offer`，总量是待复核的已存分块字节。损坏的块会重传。取 `0` 时表示最终整文件校验。此时进度达到 100% 仍须等待 `on_complete`，才能认定校验和落盘都成功。运行中可按传输 ID 取消。
+
+### 0.4.2　修复接收方准备期间的取消
+
+发送方刚提交文件清单就取消时，接收端的磁盘线程可能仍在处理文件邀请。此时收到的取消指令会排到文件邀请之后、下一次重试之前执行。已经开始接收或复验断点的文件仍可直接取消。现有 C/C++ 接口和传输格式保持不变。
 
 ## P4　已验证范围
 
