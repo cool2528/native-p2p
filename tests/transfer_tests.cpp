@@ -117,6 +117,7 @@ struct PairState {
     std::atomic<std::uint64_t> final_checked{0};
     std::string host_bytes;
     bool host_eof = false;
+    std::atomic<bool> hold_offer{false};
     // Set by the test body after the pair exists; read on the writer thread.
     std::atomic<TransferManager *> cancel_target{nullptr};
 };
@@ -160,8 +161,8 @@ Pair make_pair(const std::string &room, std::uint16_t port, const std::filesyste
         state.host_eof = true;
     };
     TransferCallbacks acb_t;
-    acb_t.on_verify = [&](std::uint64_t tid, const std::string &, bool resuming,
-                          std::uint64_t done, std::uint64_t total) {
+    acb_t.on_verify = [&](std::uint64_t tid, const std::string &, bool resuming, std::uint64_t done,
+                          std::uint64_t total) {
         if (resuming && done == 0) {
             if (TransferManager *tm = state.cancel_target.load())
                 tm->cancel(tid);
@@ -170,11 +171,13 @@ Pair make_pair(const std::string &room, std::uint16_t port, const std::filesyste
             (resuming ? state.resumed_checked : state.final_checked) = done;
     };
     acb_t.on_offer = [&](const TransferMeta &meta) {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        state.offer_total = meta.total_size;
-        state.offer_chunks = meta.chunk_count;
-        state.offer_resume = meta.resume_from_bytes;
-        return true;
+        {
+            std::lock_guard<std::mutex> lock(state.mutex);
+            state.offer_total = meta.total_size;
+            state.offer_chunks = meta.chunk_count;
+            state.offer_resume = meta.resume_from_bytes;
+        }
+        return wait_until([&] { return !state.hold_offer.load(); }, 10);
     };
     acb_t.on_complete = [&](std::uint64_t, const std::string &path, const std::string &sha) {
         std::lock_guard<std::mutex> lock(state.mutex);
@@ -278,6 +281,44 @@ int run_transfer_tests() {
         check(std::filesystem::exists(dst_dir / "empty.bin") &&
                   std::filesystem::file_size(dst_dir / "empty.bin") == 0,
               "empty file wrong on receiver");
+        teardown(pair);
+    }
+
+    // A CANCEL can reach the network thread while the writer is still in on_offer.
+    {
+        PairState state;
+        const auto dir = scratch_dir("early-cancel");
+        const auto source = dir / "early.bin";
+        write_pattern_file(source, 65536, 12);
+        Pair pair = make_pair("early-cancel", broker_port, dir / "dst", 16384, state);
+        state.hold_offer = true;
+        const auto tid = pair.offer_tm->send_file(source.string());
+        check(tid && wait_until(
+                         [&] {
+                             std::lock_guard<std::mutex> lock(state.mutex);
+                             return state.offer_total == 65536;
+                         },
+                         10),
+              "receiver did not enter on_offer");
+        pair.offer_tm->cancel(tid);
+        // Let the network thread drain the cancel before releasing the writer.
+        check(pair.offer->stream_write(77, Bytes{'o', 'k'}) && pair.offer->stream_close(77),
+              "early-cancel marker failed");
+        check(wait_until(
+                  [&] {
+                      std::lock_guard<std::mutex> lock(state.mutex);
+                      return state.host_eof;
+                  },
+                  5),
+              "network thread stalled during on_offer");
+        state.hold_offer = false;
+        check(wait_until([&] { return state.recv_errors == 1; }, 5), "early cancellation was lost");
+        check(state.recv_completed == 0, "cancelled transfer completed");
+        check(pair.offer_tm->send_file(source.string()) == tid, "same-file retry did not start");
+        check(wait_until([&] { return state.recv_completed == 1 && state.send_completed == 1; }, 15),
+              "early cancellation blocked the same-file retry");
+        check(state.recv_errors == 1 && read_all(dir / "dst" / "early.bin") == read_all(source),
+              "same-file retry was affected by stale cancellation");
         teardown(pair);
     }
 

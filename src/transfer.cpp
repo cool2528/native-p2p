@@ -310,7 +310,7 @@ struct TransferManager::Impl {
         std::vector<Hash> chunk_hashes;
     };
     struct WriteJob {
-        enum class Kind { Offer, Chunk } kind = Kind::Chunk;
+        enum class Kind { Offer, Chunk, Cancel } kind = Kind::Chunk;
         RecvOffer offer;
         std::uint64_t tid = 0;
         std::uint64_t chunk_index = 0;
@@ -616,17 +616,31 @@ struct TransferManager::Impl {
         }
     }
 
-    void enqueue_offer(RecvOffer offer) {
-        // Offload all disk I/O (resume re-hashing, resize_file, finalize) to
-        // writer_thread so the Session network thread never stalls on disk.
+    void enqueue_control(WriteJob job) {
         {
             std::lock_guard<std::mutex> lock(write_mutex);
-            WriteJob job;
-            job.kind = WriteJob::Kind::Offer;
-            job.offer = std::move(offer);
             write_queue.push_back(std::move(job));
         }
         write_cv.notify_one();
+    }
+
+    bool cancel_receive(std::uint64_t tid) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            auto it = receives.find(tid);
+            if (it != receives.end()) {
+                it->second->cancelled = true;
+                receives.erase(it);
+            } else if (checking && checking->tid == tid) {
+                if (checking->cancelled.exchange(true))
+                    return true;
+            } else {
+                return false;
+            }
+        }
+        if (cb.on_error)
+            cb.on_error(tid, "transfer cancelled by peer");
+        return true;
     }
 
     void persist_state(const std::shared_ptr<RecvTransfer> &recv) {
@@ -969,6 +983,10 @@ struct TransferManager::Impl {
                 handle_offer(job.offer);
                 continue;
             }
+            if (job.kind == WriteJob::Kind::Cancel) {
+                cancel_receive(job.tid);
+                continue;
+            }
             std::shared_ptr<RecvTransfer> recv;
             {
                 std::lock_guard<std::mutex> lock(mutex);
@@ -1208,7 +1226,10 @@ struct TransferManager::Impl {
                 send_control(3, payload); // REJECT inconsistent manifest immediately
                 return;
             }
-            enqueue_offer(std::move(offer));
+            WriteJob job;
+            job.kind = WriteJob::Kind::Offer;
+            job.offer = std::move(offer);
+            enqueue_control(std::move(job));
             break;
         }
         case 2: { // RESUME_BITMAP
@@ -1321,19 +1342,11 @@ struct TransferManager::Impl {
         case 7: { // CANCEL
             const std::uint64_t tid = r.u64();
             std::shared_ptr<SendTransfer> send;
-            std::shared_ptr<RecvTransfer> recv;
             {
                 std::lock_guard<std::mutex> lock(mutex);
                 auto sit = sends.find(tid);
                 if (sit != sends.end())
                     send = sit->second;
-                auto rit = receives.find(tid);
-                if (rit != receives.end())
-                    recv = rit->second;
-                else if (checking && checking->tid == tid)
-                    recv = checking;
-                if (recv)
-                    recv->cancelled = true;
             }
             if (send) {
                 {
@@ -1343,13 +1356,13 @@ struct TransferManager::Impl {
                 }
                 report_send_error(send, "transfer cancelled");
             }
-            if (recv) {
-                {
-                    std::lock_guard<std::mutex> lock(mutex);
-                    receives.erase(tid);
-                }
-                if (cb.on_error)
-                    cb.on_error(tid, "transfer cancelled by peer");
+            if (!cancel_receive(tid) && !send) {
+                // OFFER is handled asynchronously. Replay a cancellation that
+                // raced registration in FIFO order, before any same-ID retry.
+                WriteJob job;
+                job.kind = WriteJob::Kind::Cancel;
+                job.tid = tid;
+                enqueue_control(std::move(job));
             }
             break;
         }
