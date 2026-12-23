@@ -391,17 +391,57 @@ jobs:
           if [ -z "${ANDROID_HOME:-}" ]; then echo "::error::ANDROID_HOME unset on runner"; exit 1; fi
           bash scripts/android/run_emulator_test.sh
 
+  desktop-sdk:
+    if: startsWith(github.ref, 'refs/tags/v')
+    uses: ./.github/workflows/desktop-sdk.yml
+
   publish-release:
     name: publish-release
-    needs: [build, android, ios]
+    needs: [build, android, ios, sanitizers, android-runtime, desktop-sdk]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-22.04
     permissions:
+      actions: read
       contents: write
     defaults:
       run:
         shell: bash
     steps:
+      - name: Verify and attach the four desktop SDKs and corresponding source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release view "$GITHUB_REF_NAME" --json isDraft --jq '.isDraft' | grep -qx true
+          gh run download "$GITHUB_RUN_ID" --pattern 'native-p2p-sdk-*' --dir sdk
+          version=${GITHUB_REF_NAME#v}
+          archives=()
+          for platform in windows-x64 linux-x64 macos-arm64 macos-x64; do
+            dir="sdk/native-p2p-sdk-$platform"
+            (cd "$dir" && tr -d '\r' < SHA256.txt | sha256sum --check -)
+            file="$dir/native-p2p-sdk-$version-$platform.zip"
+            unzip -p "$file" DELIVERY.json | jq -e --arg sha "$GITHUB_SHA" --arg platform "$platform" \
+              --arg version "$version" '.git_revision == $sha and .sdk.platform == $platform and .sdk.version == $version'
+            archives+=("$file")
+          done
+          source=sdk/native-p2p-sdk-linux-x64/native-p2p-source.zip
+          unzip -p "$source" DELIVERY.json | jq -e --arg sha "$GITHUB_SHA" '.git_revision == $sha'
+          gh release upload "$GITHUB_REF_NAME" "${archives[@]}" "$source" --clobber
+      - name: Check release assets and upload SHA-256 sums
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases" | jq -er --arg tag "$GITHUB_REF_NAME" '
+            .[] | select(.tag_name == $tag and .draft) | .assets
+            | map(select(.name != "SHA256SUMS.txt")) | sort_by(.name)
+            | if length != 18 or any(.state != "uploaded" or .size <= 0 or
+                ((.digest // "") | test("^sha256:[0-9a-f]{64}$") | not))
+              then error("Incomplete release assets") else .[] | "\(.digest[7:])  \(.name)" end
+          ' > SHA256SUMS.txt
+          gh release upload "$GITHUB_REF_NAME" SHA256SUMS.txt --clobber
       - name: Undraft the release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

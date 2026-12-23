@@ -1,6 +1,7 @@
 name: NativeP2P 桌面 SDK 试用包
 
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:
