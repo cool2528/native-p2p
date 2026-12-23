@@ -4,7 +4,7 @@ NativeP2P 是自主研发的 C++ P2P 连接组件，基于标准协议和开源�
 
 ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libjuice；TLS 与密码算法来自 OpenSSL。依赖来源、修改范围和许可见 [第三方声明](THIRD_PARTY_NOTICES.md)。
 
-当前源码版本为 `0.4.1` 候选版，尚未发布。正式版本见 GitHub Releases。CMake 项目名为 `native_p2p`，采用 C++17。项目自有代码使用 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
+当前源码版本为 `0.4.1`。[下载 NativeP2P v0.4.1](https://github.com/cool2528/native-p2p/releases/tag/v0.4.1)。CMake 项目名为 `native_p2p`，采用 C++17。项目自有代码使用 MIT 许可证（见 [LICENSE](LICENSE)），第三方组件条款见上方第三方声明。
 
 ## 能力与程序
 
@@ -32,13 +32,13 @@ ICE 候选收集、连通性检查、提名及 STUN/TURN 基础能力来自 libj
 
 可选的 `p2p_webrtc` SDK 为桌面应用提供标准 WebRTC DataChannel，复用本仓库的 libjuice。`np2p_external_*` 允许应用通过自己的房间服务转交原生 QUIC 信令。两个通道可以按对端同时使用。常规构建保留原依赖，测试对端 `p2p_webrtc_probe` 不随安装包分发。详见 [WebRTC 接入与验证](docs/webrtc-integration.md)。
 
-已配置双协议 Release 构建时，可执行 `python scripts/package.py --sdk` 生成静态 SDK 和源码包。SDK 带有可迁移的 CMake 配置、下游示例和有序链接清单。详见[打包说明](CONTRIBUTING.md#打包)。
+桌面集成请下载 `native-p2p-sdk-0.4.1-*.zip`，按平台选择 Windows x64、macOS arm64、macOS x64 或 Linux x64。SDK 带有可迁移的 CMake 配置、下游示例和有序链接清单。已配置双协议 Release 构建时，也可执行 `python scripts/package.py --sdk` 生成静态 SDK 和源码包。详见[打包说明](CONTRIBUTING.md#打包)。
 
 ## Actions 自动构建
 
 工作流在推送到 `main`（及 `v*` tag）、`pull_request` 和手动 `workflow_dispatch` 时触发，桌面五平台 job 使用只读仓库权限，分别执行 Release 构建、CTest、[11 项本机集成验证](scripts/integration.py)、7 项独立 STUN 回归及[9 项无信令手动配对验证](scripts/test_manual_pair.py)，并在 job 内生成测试包做解包冒烟测试；另有 Android（双 ABI，构建 `libnativep2p.so` 并校验 JNI 导出）、iOS（arm64 核心库 + Swift 类型检查）与 Linux Sanitizer（ASan/UBSan）job。
 
-**不再上传 Actions artifacts**（存储单独计费）：日常构建产物只留在各 job 工作区内验证后即弃。正式发布走 GitHub Release：推送 `v*` tag 后各 job 把平台包、Android `.so`、iOS 静态库**直传 Release 附件**（不经 artifact 中转），可从仓库的 Releases 页面下载（如 `v0.2.0-rc.1`）；也可按下方「本地源码构建」在本地生成。
+日常构建仅在各任务的工作区内验证程序包。推送 `v*` 标签后，各任务把平台包、Android `.so` 和 iOS 静态库直接上传到 GitHub Release 草稿。独立的桌面 SDK 工作流可以手动运行，生成的试用包保存在 Actions 中。正式发布的 SDK 和配套源码可从 [Releases](https://github.com/cool2528/native-p2p/releases) 下载。
 
 包内包含 `bin/` 下的 3 个正式程序、2 个测试程序及原生静态 OpenSSL CLI，以及 `config/openssl.cnf`、许可、文档、`SHA256SUMS.txt` 和 `BUILDINFO.json`；临时 TLS 测试私钥及凭据排除在上传内容外。CI 固定从源码构建 OpenSSL 3.6.3 并静态链接，Windows 使用静态 CRT。
 

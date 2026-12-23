@@ -1,6 +1,6 @@
 # NativeP2P 与 Lumen 的 WebRTC 互通改造
 
-本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。NativeP2P 0.4.1 是未发布的候选版。Windows x64 与 Ubuntu 24.04 x64 已完成本机验证，macOS、Safari 和外部网络仍需验证。NativeP2P 的原发布流程和 CMake 默认开关保持不变。
+本轮从 NativeP2P v0.3.2（`36abcdf`）和 Lumen v1.2.0-rc.5（`9258d8e`）起步。[NativeP2P v0.4.1](https://github.com/cool2528/native-p2p/releases/tag/v0.4.1) 提供 Windows x64、macOS arm64、macOS x64 和 Linux x64 的桌面 SDK。NativeP2P 的 CMake 默认开关保持不变。
 
 ## 决策与范围
 
@@ -146,6 +146,6 @@ WebRTC 续传先复核双方前缀 SHA-256，摘要不匹配会从零重传，�
 | 两个 Windows Tauri 进程与一个浏览器 | 双协议、各独立开关、全关闭以及旧版房间服务和旧网页均通过，核对实际保存的文件 |
 | 安装包 | Windows NSIS 与 Linux DEB 已本机构建并解包运行，内含原生组件和许可。两端与 Chrome 同房，三个发送方各发一份文件，两位接收方分别保存，共六次内容核对通过 |
 
-Windows x64 全量编译的 usrsctp 在 `sctp_usrreq.c` 有 C4319，在 `sctp_output.c` 的条件清理逻辑有 C4703，保留原警告和固定的上游源码。Windows 版 Playwright WebKit 27.2 未提供 `RTCPeerConnection`。真实 Safari、macOS 构建、跨运营商、公网 IPv6 及 UDP 受限网络尚缺实测。强制中继已在本机用临时 TURN/UDP 凭据分别验证 SDK 和 Lumen 的手动发送入口。Lumen 原生试用包首次启动使用自动选择，保留已有手动开关。常规发行包保持原路径。
+Windows x64 全量编译的 usrsctp 在 `sctp_usrreq.c` 有 C4319，在 `sctp_output.c` 的条件清理逻辑有 C4703，保留原警告和固定的上游源码。Windows 版 Playwright WebKit 27.2 未提供 `RTCPeerConnection`。两种架构的 macOS 已在 GitHub Actions 通过构建和浏览器互传测试。Mac 与 Windows 双机、真实 Safari、跨运营商、公网 IPv6 及 UDP 受限网络尚缺实测。强制中继已在本机用临时 TURN/UDP 凭据分别验证 SDK 和 Lumen 的手动发送入口。Lumen 原生试用包首次启动使用自动选择，保留已有手动开关。常规发行包保持原路径。
 
 Lumen 仓库的 `docs/native-transport.md` 记录桌面打包、开关、性能测量和复测方式。跨网复测应按网络环境分别记录成功次数、协商时间、完整文件吞吐、CPU、内存峰值和中继比例。只保留阶段、错误类别和时长，不记录文件内容、凭据、完整 SDP 或安全码。
