@@ -508,6 +508,9 @@ int udp_get_addrs(socket_t sock, addr_record_t *records, size_t count) {
 	for (int i = 0; i < list->iAddressCount; ++i) {
 		struct sockaddr *sa = list->Address[i].lpSockaddr;
 		socklen_t len = list->Address[i].iSockaddrLength;
+		// ::1 and all IPv4-mapped addresses share the same IPv6 /64.
+		// Normalize before filtering and comparing interface addresses.
+		addr_unmap_inet6_v4mapped(sa, &len);
 		if ((sa->sa_family == AF_INET ||
 		     (sa->sa_family == AF_INET6 && bound.addr.ss_family == AF_INET6)) &&
 		    !addr_is_local(sa)) {
@@ -517,7 +520,6 @@ int udp_get_addrs(socket_t sock, addr_record_t *records, size_t count) {
 					memcpy(&current->addr, sa, len);
 					current->len = len;
 					current->socktype = SOCK_DGRAM;
-					addr_unmap_inet6_v4mapped((struct sockaddr *)&current->addr, &current->len);
 					addr_set_port((struct sockaddr *)&current->addr, port);
 					++current;
 				}

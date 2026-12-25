@@ -4,6 +4,10 @@ NativeP2P 使用固定版本 libjuice **v1.7.0**，上游提交为 `5948a4162d37
 
 公有扩展头为 [juice_ext.h](../third_party/libjuice/include/juice/juice_ext.h)，实现为 [juice_ext.c](../src/juice_ext.c)，内部接入点位于 [agent.c](../third_party/libjuice/src/agent.c)、[agent.h](../third_party/libjuice/src/agent.h) 和 [ice.h](../third_party/libjuice/src/ice.h)。依赖固定提交的私有结构和锁约定，升级 libjuice 时须重新审阅并重测。上游版权头、MPL-2.0 许可和修改源码均保留；详见 [第三方声明](../THIRD_PARTY_NOTICES.md)。
 
+## Windows 双栈地址
+
+Windows 在双栈套接字上会以 IPv4 映射地址返回 IPv4 网卡。[udp.c](../third_party/libjuice/src/udp.c) 在本地地址过滤及去重前将其还原为 IPv4，避免 IPv6 前缀去重把所有 IPv4 接口和 `::1` 合并。Windows 回归测试在同一台主机上对照 IPv4 和双栈的候选收集结果。
+
 ## 映射观察 API
 
 ```c

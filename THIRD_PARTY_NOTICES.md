@@ -13,7 +13,7 @@ NativeP2P 自主实现 TLS 房间信令、同 socket STUN 采样扩展、受限�
 | 版权 | Paul-Louis Ageneau 及各源文件列明的贡献者；以保留的文件头为准 |
 | 主体许可 | Mozilla Public License 2.0（MPL-2.0），完整文本见 [LICENSE](third_party/libjuice/LICENSE) |
 
-本地修改包括同 ICE UDP socket 的 STUN 观察回调、有界探测条目、relay-only 候选对约束及候选容量调整，详见 [扩展设计](docs/libjuice-extension.md)。[扩展头](third_party/libjuice/include/juice/juice_ext.h) 与 [扩展实现](src/juice_ext.c) 同样带有 MPL-2.0 声明；它们和修改后的 libjuice 源文件均随仓库提供。
+本地修改包括同 ICE UDP socket 的 STUN 观察回调、有界探测条目、relay-only 候选对约束、Windows 双栈地址去重修复及候选容量调整，详见 [扩展设计](docs/libjuice-extension.md)。[扩展头](third_party/libjuice/include/juice/juice_ext.h) 与 [扩展实现](src/juice_ext.c) 同样带有 MPL-2.0 声明；它们和修改后的 libjuice 源文件均随仓库提供。
 
 分发时保留完整 MPL 文本、原源码版权与许可头，并按 MPL-2.0 提供其覆盖文件及修改的对应源码。发布包含该组件的二进制时，应明确对应源码的获取方式。文件适用的许可保持独立，不以项目定位替换第三方声明。
 

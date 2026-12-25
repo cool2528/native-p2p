@@ -55,10 +55,10 @@ struct DestroyServer {
 };
 using Agent = std::unique_ptr<juice_agent_t, DestroyAgent>;
 using Server = std::unique_ptr<juice_server_t, DestroyServer>;
-Agent agent(Context &c) {
+Agent agent(Context &c, const char *bind_address = "127.0.0.1") {
     juice_config_t cfg{};
     cfg.concurrency_mode = JUICE_CONCURRENCY_MODE_THREAD;
-    cfg.bind_address = "127.0.0.1";
+    cfg.bind_address = bind_address;
     cfg.cb_candidate = Context::candidate;
     cfg.cb_state_changed = Context::changed;
     cfg.cb_recv = Context::recv;
@@ -76,6 +76,24 @@ template <class F> bool wait(F f, int ms) {
     }
     return f();
 }
+#ifdef _WIN32
+bool has_ipv4_host(const char *bind_address) {
+    Context ctx;
+    auto a = agent(ctx, bind_address);
+    ensure(juice_gather_candidates(a.get()) == 0, "gather Windows host candidates");
+    std::lock_guard<std::mutex> lock(ctx.mutex);
+    return std::any_of(ctx.candidates.begin(), ctx.candidates.end(), [](const std::string &line) {
+        const auto c = p2p::parse_candidate(line);
+        return c && c->type == "host" && c->address.find(':') == std::string::npos &&
+               c->address.compare(0, 4, "127.") != 0;
+    });
+}
+void windows_dual_stack_test() {
+    // An offline runner may have loopback only. Use the IPv4 socket as a reference.
+    if (has_ipv4_host("0.0.0.0"))
+        ensure(has_ipv4_host(nullptr), "dual-stack ICE lost all non-loopback IPv4 hosts");
+}
+#endif
 void mapping_test() {
     std::vector<Server> servers;
     std::vector<std::uint16_t> ports;
@@ -203,6 +221,9 @@ void predicted_ice_pair() {
 } // namespace
 int run_ice_tests() {
     juice_set_log_level(JUICE_LOG_LEVEL_ERROR);
+#ifdef _WIN32
+    windows_dual_stack_test();
+#endif
     mapping_test();
     predicted_ice_pair();
     return 0;

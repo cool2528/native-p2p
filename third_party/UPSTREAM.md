@@ -13,6 +13,7 @@ NativeP2P maintains this dependency as vendored source, without a nested Git rep
 
 Project-maintained changes:
 
+- Windows dual-stack sockets unmap IPv4 addresses before local-address filtering and IPv6 prefix deduplication.
 - A bounded callback interface for observing STUN mappings on the active ICE socket.
 - Up to eight additional numeric STUN destinations per ICE agent.
 - A relay-only policy enforced at the local candidate-pair creation boundary.
