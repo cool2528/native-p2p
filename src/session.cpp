@@ -1621,8 +1621,14 @@ void Session::Impl::run() {
                 quic_started = false;
                 quic_decided = true; // fall back to legacy for unsent streams
             }
-            if (!announced_connected && now >= connect_deadline)
+            if (!announced_connected && now >= connect_deadline) {
+                // The session deadline can precede libjuice's ICE failure timer.
+                // Only classify a completed, authenticated candidate exchange.
+                if (cfg.sdk.relay_mode == RelayMode::Off && remote_description && remote_end &&
+                    !ever_connected)
+                    throw SessionFailure(SessionError::IceFailed, "No usable ICE path before deadline");
                 throw SessionFailure(SessionError::ConnectTimeout, "Session connect deadline elapsed");
+            }
 
             // Relay heartbeat keeps the broker's idle timeout at bay.
             if (relay_active && cfg.relay_heartbeat_seconds > 0 && now >= next_heartbeat) {

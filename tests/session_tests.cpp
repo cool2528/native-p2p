@@ -571,7 +571,7 @@ int run_session_tests() {
         np2p_identity_create(), np2p_identity_destroy);
     check(identity != nullptr, "in-memory identity");
     Key retained{}, previous_peer{};
-    for (int scenario = 0; scenario < 3; ++scenario) {
+    for (int scenario = 0; scenario < 4; ++scenario) {
         struct Host {
             np2p_engine_t *remote = nullptr;
             std::string sas;
@@ -583,7 +583,9 @@ int run_session_tests() {
             np2p_external_config_v1 config{};
             config.abi_version = NP2P_EXTERNAL_ABI_V1;
             config.room = "external-identity-test";
-            config.bind_address = "127.0.0.1";
+            // Exchange all authenticated ICE signals but leave no common address family.
+            config.bind_address = scenario == 3 && !offer ? "::1" : "127.0.0.1";
+            config.connect_timeout_seconds = scenario == 3 ? 3 : 30;
             config.offer = offer;
             config.user = &host;
             config.send_signal = [](void *user, const uint8_t *frame, size_t size) {
@@ -631,6 +633,10 @@ int run_session_tests() {
             check(connected && a.sas.size() == 6 && a.sas == b.sas, "external SAS mismatch");
             check(!a.delivery_failed && !b.delivery_failed, "external frame loss");
             check(std::strstr(diag, "quic-v1") != nullptr, "external QUIC missing");
+        } else if (scenario == 3) {
+            check(!connected && a.sas.size() == 6 && a.sas == b.sas, "expected verified peers");
+            check(a.error == static_cast<int>(SessionError::IceFailed),
+                  "authenticated peers with no common ICE path must report ICE failure");
         } else {
             auto expected = scenario == 1 ? SessionError::PairingRejected : SessionError::AuthFailed;
             check(!connected && a.error == static_cast<int>(expected), "external authentication");
