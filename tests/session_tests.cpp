@@ -71,6 +71,35 @@ struct Recorder {
     }
 };
 
+// A silent first STUN server must not consume the entire gathering window.
+struct SilentStun {
+    decltype(::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)) fd = ::socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    std::string address;
+    SilentStun() {
+        sockaddr_in bind_addr{};
+        bind_addr.sin_family = AF_INET;
+        bind_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        auto *addr = reinterpret_cast<sockaddr *>(&bind_addr);
+        socklen_t size = sizeof(bind_addr);
+        check(::bind(fd, addr, size) == 0 && ::getsockname(fd, addr, &size) == 0, "STUN fixture bind");
+        address = "127.0.0.1:" + std::to_string(ntohs(bind_addr.sin_port));
+    }
+    ~SilentStun() {
+#ifdef _WIN32
+        closesocket(fd);
+#else
+        ::close(fd);
+#endif
+    }
+    bool probed() const {
+        fd_set read{};
+        FD_ZERO(&read);
+        FD_SET(fd, &read);
+        timeval timeout{};
+        return ::select(static_cast<int>(fd) + 1, &read, nullptr, nullptr, &timeout) == 1;
+    }
+};
+
 struct CCallbacks {
     static void on_datagram(void *user, const std::uint8_t *data, std::size_t len) {
         auto *rec = static_cast<Recorder *>(user);
@@ -571,6 +600,8 @@ int run_session_tests() {
         np2p_identity_create(), np2p_identity_destroy);
     check(identity != nullptr, "in-memory identity");
     Key retained{}, previous_peer{};
+    SilentStun silent, backup;
+    const char *stun_servers[] = {silent.address.c_str(), backup.address.c_str()};
     for (int scenario = 0; scenario < 4; ++scenario) {
         struct Host {
             np2p_engine_t *remote = nullptr;
@@ -586,6 +617,10 @@ int run_session_tests() {
             // Exchange all authenticated ICE signals but leave no common address family.
             config.bind_address = scenario == 3 && !offer ? "::1" : "127.0.0.1";
             config.connect_timeout_seconds = scenario == 3 ? 3 : 30;
+            if (scenario == 3 && offer) {
+                config.stun_servers = stun_servers;
+                config.stun_count = 2;
+            }
             config.offer = offer;
             config.user = &host;
             config.send_signal = [](void *user, const uint8_t *frame, size_t size) {
@@ -635,6 +670,7 @@ int run_session_tests() {
             check(std::strstr(diag, "quic-v1") != nullptr, "external QUIC missing");
         } else if (scenario == 3) {
             check(!connected && a.sas.size() == 6 && a.sas == b.sas, "expected verified peers");
+            check(silent.probed() && backup.probed(), "first silent STUN server blocked backup probe");
             check(a.error == static_cast<int>(SessionError::IceFailed),
                   "authenticated peers with no common ICE path must report ICE failure");
         } else {

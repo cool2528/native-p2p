@@ -1336,8 +1336,9 @@ void Session::Impl::run() {
         bool remote_description = false, remote_end = false, remote_ice_end = false;
         bool remote_samples_complete = false, gather_done = false, end_sent = false;
         bool prediction_planned = !prediction_enabled || relay_required;
-        bool probes_disabled = numeric_pool.empty() || !prediction_enabled;
+        bool sequential_samples = true;
         std::optional<std::size_t> active_probe;
+        auto probe_deadline = started;
         std::size_t next_probe = 0;
         std::set<std::size_t> mapping_indices;
         std::vector<MappingSample> local_samples;
@@ -1660,24 +1661,33 @@ void Session::Impl::run() {
                 }
             }
 
-            // Sequential same-socket probes (prediction scheduling).
-            if (prediction_enabled && !probes_disabled && !end_sent && !active_probe &&
+            // Keep the normal samples sequential. If a server is silent, let
+            // another configured server discover a usable mapping within the
+            // same four-second window. Overlapping replies are not ordered
+            // observations and must never drive port prediction.
+            if (active_probe && next_probe < numeric_pool.size() && now >= probe_deadline) {
+                active_probe.reset();
+                sequential_samples = false;
+            }
+            if (prediction_enabled && !end_sent && !active_probe &&
                 next_probe < numeric_pool.size() &&
                 now - started < std::chrono::seconds(4)) {
-                const auto idx = next_probe++;
+                const auto idx = next_probe;
                 const auto &ep = numeric_pool[idx];
                 const int n = p2p_juice_probe_stun(agent.get(), ep.host.c_str(), ep.port, mapping_cb,
                                                    &probe_contexts[idx]);
-                if (n == 0)
+                if (n == 0) {
                     active_probe = idx;
-                else if (n != JUICE_ERR_NOT_AVAIL)
-                    probes_disabled = true; // keep plain ICE running
+                    probe_deadline = now + std::chrono::milliseconds(400);
+                }
+                if (n != JUICE_ERR_NOT_AVAIL)
+                    ++next_probe;
             }
             const bool sample_done = !prediction_enabled || numeric_pool.empty() ||
-                                     local_samples.size() == numeric_pool.size() || probes_disabled;
+                                     local_samples.size() == numeric_pool.size();
             if (gather_done && !end_sent &&
                 (sample_done || now - started > std::chrono::seconds(4))) {
-                Bytes end{'G', static_cast<std::uint8_t>(sample_done && prediction_enabled &&
+                Bytes end{'G', static_cast<std::uint8_t>(sequential_samples && prediction_enabled &&
                                                           local_samples.size() == numeric_pool.size()
                                                       ? 1
                                                       : 0),
