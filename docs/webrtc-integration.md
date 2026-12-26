@@ -128,6 +128,12 @@ WebRTC 续传先复核双方前缀 SHA-256，摘要不匹配会从零重传，�
 7. Node 和 Worker 仅转发已识别的 `nativeFiles: 1`。较小的成员 ID 发起协商。WebRTC 使用原有 `start/offer/answer/ice/reset`。原生升级使用 `native-file`、`v: 1` 和独立的 `session`，操作为 `request/open/signal/reject/close`。Lumen 还会给尚未收到传输请求的卡片发送可选的 `pending` 状态，说明排队、准备、暂停或终止。该提示不能确认送达或自动接受文件。它与手动配对码分离。无版本声明的成员继续走 WebRTC。
 8. 发送时记录收件人快照。所有连接就绪后只发布一张卡片。每位成员独立确认，重试只补发尚未成功的成员。原生通道在身份验证或文件传输开始后禁止静默降级。TURN、实时转发和暂存保留原手动入口。
 
+### 外部信令下的备用直连
+
+有备用直连通道的宿主可以调用 `np2p_external_create_with_ice_timeout`。最后一个参数指定从双方完成候选交换和补充检查开始，允许完全没有认证 ICE 请求或回应的秒数。设为 `0` 沿用完整的连接时限，其他取值范围为 `3` 至 `connect_timeout_seconds`。已收到认证流量的会话仍使用原时限。配对、身份验证失败和信令未完成时，宿主应保留各自的错误处理。
+
+同一 UDP 套接字上的 STUN 服务按配置顺序尝试。单个服务迟迟没有回应时，后续服务仍可在原有收集窗口内提供可用的公网地址。重叠的请求结果仅用于 ICE 候选收集。
+
 ### 0.4.1　按块准备与本地校验进度
 
 - 新增的 `np2p_file_preparation_create(path, chunk_size)` 与引擎独立。每次调用 `np2p_file_preparation_step` 最多读取一个分块，写回已处理字节和文件总大小。返回 0 时可暂停或排队继续，返回 1 时取得独立的 `np2p_prepared_file_t`，返回 -1 时通过 `np2p_last_error()` 读取错误。每个准备句柄都要调用 `np2p_file_preparation_destroy` 释放，中途释放即取消。禁止并发操作同一准备句柄。传入 0 采用 SDK 默认分块大小。

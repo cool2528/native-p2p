@@ -35,6 +35,12 @@ np2p_identity_t *np2p_identity_create(void);
 void np2p_identity_destroy(np2p_identity_t *identity);
 np2p_engine_t *np2p_external_create_with_identity(const np2p_external_config_v1 *config,
                                                  const np2p_identity_t *identity);
+// Optional early ICE failure for hosts with another direct transport. Count
+// from completed candidate exchange, only if no authenticated check was ever
+// received. Use 0 (disabled) or 3..connect_timeout_seconds. Identity may be NULL.
+np2p_engine_t *np2p_external_create_with_ice_timeout(const np2p_external_config_v1 *config,
+                                                    const np2p_identity_t *identity,
+                                                    int no_response_seconds);
 int np2p_external_start(np2p_engine_t *engine, const uint8_t peer_public[32]);
 // Copy and deliver exactly one frame, in order. Reject oversized frames,
 // stale generations (host responsibility), and submission after stop.

@@ -602,7 +602,7 @@ int run_session_tests() {
     Key retained{}, previous_peer{};
     SilentStun silent, backup;
     const char *stun_servers[] = {silent.address.c_str(), backup.address.c_str()};
-    for (int scenario = 0; scenario < 4; ++scenario) {
+    for (int scenario = 0; scenario < 5; ++scenario) {
         struct Host {
             np2p_engine_t *remote = nullptr;
             std::string sas;
@@ -615,7 +615,7 @@ int run_session_tests() {
             config.abi_version = NP2P_EXTERNAL_ABI_V1;
             config.room = "external-identity-test";
             // Exchange all authenticated ICE signals but leave no common address family.
-            config.bind_address = scenario == 3 && !offer ? "::1" : "127.0.0.1";
+            config.bind_address = scenario >= 3 && !offer ? "::1" : "127.0.0.1";
             config.connect_timeout_seconds = scenario == 3 ? 3 : 30;
             if (scenario == 3 && offer) {
                 config.stun_servers = stun_servers;
@@ -634,9 +634,10 @@ int run_session_tests() {
                 return self.accept;
             };
             config.on_error = [](void *user, int code) { static_cast<Host *>(user)->error = code; };
-            return std::unique_ptr<np2p_engine_t, decltype(&np2p_engine_destroy)>(
-                offer ? np2p_external_create_with_identity(&config, identity.get())
-                      : np2p_external_create(&config), np2p_engine_destroy);
+            auto *key = offer ? identity.get() : nullptr;
+            auto *engine = scenario == 4 ? np2p_external_create_with_ice_timeout(&config, key, 3)
+                                        : np2p_external_create_with_identity(&config, key);
+            return std::unique_ptr<np2p_engine_t, decltype(&np2p_engine_destroy)>(engine, np2p_engine_destroy);
         };
         auto offer = create(a, true), answer = create(b, false);
         check(offer && answer, "external create");
@@ -668,9 +669,10 @@ int run_session_tests() {
             check(connected && a.sas.size() == 6 && a.sas == b.sas, "external SAS mismatch");
             check(!a.delivery_failed && !b.delivery_failed, "external frame loss");
             check(std::strstr(diag, "quic-v1") != nullptr, "external QUIC missing");
-        } else if (scenario == 3) {
+        } else if (scenario >= 3) {
             check(!connected && a.sas.size() == 6 && a.sas == b.sas, "expected verified peers");
-            check(silent.probed() && backup.probed(), "first silent STUN server blocked backup probe");
+            if (scenario == 3)
+                check(silent.probed() && backup.probed(), "first silent STUN server blocked backup probe");
             check(a.error == static_cast<int>(SessionError::IceFailed),
                   "authenticated peers with no common ICE path must report ICE failure");
         } else {

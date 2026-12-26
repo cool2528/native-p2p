@@ -99,6 +99,9 @@ struct SessionConfig {
     // SignalingMode::External: forward each opaque frame, in order, over the
     // host's room connection. Scope submissions to this session generation.
     std::function<void(const Bytes &)> send_signal;
+    // External direct sessions may yield to another transport when ICE is silent
+    // after both peers finish gathering. Zero keeps the full connect deadline.
+    int ice_no_response_seconds = 0;
 };
 
 struct SessionCallbacks {

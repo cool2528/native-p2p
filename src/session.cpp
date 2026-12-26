@@ -737,6 +737,9 @@ void Session::start() {
         }
         if (cfg.connect_timeout_seconds < 3 || cfg.connect_timeout_seconds > 300)
             throw std::invalid_argument("connect_timeout_seconds must be 3..300");
+        if (cfg.ice_no_response_seconds != 0 &&
+            (cfg.ice_no_response_seconds < 3 || cfg.ice_no_response_seconds > cfg.connect_timeout_seconds))
+            throw std::invalid_argument("ice_no_response_seconds must be 0 or 3..connect_timeout_seconds");
     } catch (...) {
         impl_->started = false;
         throw;
@@ -1351,6 +1354,7 @@ void Session::Impl::run() {
         auto next_heartbeat =
             started + std::chrono::seconds(cfg.relay_heartbeat_seconds > 0 ? cfg.relay_heartbeat_seconds : 10);
         auto next_diag_snapshot = started;
+        auto no_response_deadline = Clock::time_point::max();
         const auto connect_deadline = started + std::chrono::seconds(cfg.connect_timeout_seconds);
         const auto relay_at = started + std::chrono::seconds(cfg.relay_after_seconds);
         auto next_prediction = started;
@@ -1643,6 +1647,18 @@ void Session::Impl::run() {
                 p2p_juice_ice_diagnostics_t snapshot{};
                 const bool have_snapshot =
                     p2p_juice_get_ice_diagnostics(agent.get(), &snapshot) == 0;
+                // Wait for local gathering, signaling and any predicted candidates.
+                // The counters are cumulative: any authenticated traffic keeps the
+                // original deadline, including while QUIC is still negotiating.
+                if (cfg.ice_no_response_seconds && cfg.sdk.signaling_mode == SignalingMode::External &&
+                    cfg.sdk.relay_mode == RelayMode::Off && !ever_connected && end_sent && remote_ice_end &&
+                    have_snapshot && !snapshot.binding_requests_authenticated &&
+                    !snapshot.check_responses_authenticated) {
+                    if (no_response_deadline == Clock::time_point::max())
+                        no_response_deadline = now + std::chrono::seconds(cfg.ice_no_response_seconds);
+                    if (now >= no_response_deadline)
+                        throw SessionFailure(SessionError::IceFailed, "No authenticated ICE requests or responses");
+                }
                 std::lock_guard<std::mutex> lock(mutex);
                 diag_.ice_state = juice_state_to_string(juice_get_state(agent.get()));
                 diag_.rtt_ema_ms = has_rtt ? rtt_ema_ms : 0;

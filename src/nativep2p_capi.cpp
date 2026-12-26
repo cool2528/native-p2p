@@ -161,6 +161,12 @@ np2p_engine_t *np2p_external_create(const np2p_external_config_v1 *config) {
 
 np2p_engine_t *np2p_external_create_with_identity(const np2p_external_config_v1 *config,
                                                  const np2p_identity_t *identity) {
+    return np2p_external_create_with_ice_timeout(config, identity, 0);
+}
+
+np2p_engine_t *np2p_external_create_with_ice_timeout(const np2p_external_config_v1 *config,
+                                                    const np2p_identity_t *identity,
+                                                    int no_response_seconds) {
     try {
         if (!config || config->abi_version != NP2P_EXTERNAL_ABI_V1 || !config->room ||
             !config->send_signal || !config->confirm_pairing || config->stun_count > 16 ||
@@ -178,6 +184,7 @@ np2p_engine_t *np2p_external_create_with_identity(const np2p_external_config_v1 
             cfg.bind_address = config->bind_address;
         if (config->connect_timeout_seconds)
             cfg.connect_timeout_seconds = config->connect_timeout_seconds;
+        cfg.ice_no_response_seconds = no_response_seconds;
         for (size_t i = 0; i < config->stun_count; ++i) {
             if (!config->stun_servers[i])
                 throw std::invalid_argument("Missing STUN server");
